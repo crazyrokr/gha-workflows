@@ -16,7 +16,9 @@ invariants every add-on repo would otherwise re-implement on its own:
 - requested ports are published on `127.0.0.1` only, never on all interfaces;
 - a gated run without a Docker daemon is an error, never a silent green.
 
-The package depends on the standard library and pytest only.
+The container and launch modules need nothing outside the standard library;
+the plugin modules need pytest, 7.2 or newer, for the hook wrapper the failure
+dump uses.
 
 ### Adopting the package
 
@@ -26,7 +28,10 @@ Pin it in your test requirements, by tag:
 ha-addon-e2e @ git+https://github.com/crazyrokr/gha-workflows.git@ha-addon-e2e-v0.1.0#subdirectory=ha-addon-e2e
 ```
 
-Load the plugin modules from your e2e `conftest.py`:
+Declare the plugin modules in your repository's top-level `conftest.py` — the
+file at the root, next to `tests/`. pytest refuses `pytest_plugins` in a nested
+conftest, so putting this in `tests/e2e/conftest.py` would break the plain
+`pytest tests` run below:
 
 ```python
 pytest_plugins = ("ha_addon_e2e.plugin", "ha_addon_e2e.mysql")
