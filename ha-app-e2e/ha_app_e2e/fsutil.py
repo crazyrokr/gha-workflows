@@ -6,7 +6,7 @@ import subprocess
 import warnings
 from pathlib import Path
 
-# Standalone callers have no add-on image at hand; launch() always passes the
+# Standalone callers have no app image at hand; launch() always passes the
 # image it built, which is guaranteed present and carries chown.
 CHOWN_IMAGE = "alpine:latest"
 
@@ -20,7 +20,7 @@ def chown(path, uid, gid, image=CHOWN_IMAGE):
         )
         return True
     except (subprocess.SubprocessError, OSError) as error:
-        warnings.warn(f"ha-addon-e2e: could not reclaim {path} ({error}); leaving as-is")
+        warnings.warn(f"ha-app-e2e: could not reclaim {path} ({error}); leaving as-is")
         return False
 
 

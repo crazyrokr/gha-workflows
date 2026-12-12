@@ -4,8 +4,8 @@ import subprocess
 
 import pytest
 
-import ha_addon_e2e.mysql as mysql_module
-from ha_addon_e2e.mysql import MysqlServer
+import ha_app_e2e.mysql as mysql_module
+from ha_app_e2e.mysql import MysqlServer
 
 
 def _sql(cmd):
@@ -46,7 +46,7 @@ def test_count_tables_sql_is_schema_scoped(recorded):
 
 
 def test_queries_run_as_root_over_tcp(recorded):
-    # Given the add-on reaches mysql over TCP, never through the unix socket
+    # Given the app reaches mysql over TCP, never through the unix socket
     # When any MysqlServer query runs
     # Then the docker exec carries the loopback host, the root credentials
     # and -N, so the count parses as a bare number

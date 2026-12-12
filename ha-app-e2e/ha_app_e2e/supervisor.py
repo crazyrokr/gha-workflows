@@ -1,4 +1,4 @@
-"""The fake Supervisor the harness serves add-on options from."""
+"""The fake Supervisor the harness serves app options from."""
 
 FAKE_SUPERVISOR_JS = """
 const http = require("http"), fs = require("fs");

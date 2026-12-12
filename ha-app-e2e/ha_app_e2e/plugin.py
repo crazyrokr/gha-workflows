@@ -1,7 +1,7 @@
 """The pytest plugin a consumer loads: gate, docker fixtures, failure diagnostics.
 
 Load it from the consumer's conftest with
-`pytest_plugins = ("ha_addon_e2e.plugin",)`.
+`pytest_plugins = ("ha_app_e2e.plugin",)`.
 """
 
 import os
@@ -9,13 +9,13 @@ import subprocess
 
 import pytest
 
-from ha_addon_e2e.container import LAUNCHED
+from ha_app_e2e.container import LAUNCHED
 
 
 def pytest_collection_modifyitems(config, items):
-    if os.environ.get("HA_ADDON_E2E") == "1":
+    if os.environ.get("HA_APP_E2E") == "1":
         return
-    skip = pytest.mark.skip(reason="Docker e2e suite: set HA_ADDON_E2E=1")
+    skip = pytest.mark.skip(reason="Docker e2e suite: set HA_APP_E2E=1")
     for item in items:
         if "e2e" in item.path.parts:
             item.add_marker(skip)
@@ -40,14 +40,14 @@ def docker():
         subprocess.run(["docker", "version"], capture_output=True, timeout=30,
                        check=True)
     except (subprocess.SubprocessError, OSError):
-        if os.environ.get("HA_ADDON_E2E") == "1":
-            pytest.fail("HA_ADDON_E2E=1 but the Docker daemon is not available")
+        if os.environ.get("HA_APP_E2E") == "1":
+            pytest.fail("HA_APP_E2E=1 but the Docker daemon is not available")
         pytest.skip("Docker is not available")
 
 
 @pytest.fixture(scope="session")
 def e2e_network(docker):
-    name = f"ha-addon-e2e-{os.getpid()}"
+    name = f"ha-app-e2e-{os.getpid()}"
     subprocess.run(["docker", "network", "create", name],
                    capture_output=True, text=True, timeout=60, check=True)
     yield name

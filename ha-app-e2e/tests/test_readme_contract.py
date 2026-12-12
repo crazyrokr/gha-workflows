@@ -42,17 +42,17 @@ def test_documented_layout_survives_a_full_suite_run(pytester, monkeypatch):
     # hermetic
     # Then pytest collects everything and skips only the e2e item — a
     # conftest pytest refuses to load would error the run instead
-    monkeypatch.delenv("HA_ADDON_E2E", raising=False)
+    monkeypatch.delenv("HA_APP_E2E", raising=False)
     _mini_consumer(pytester)
     result = pytester.runpytest("tests", "-q")
     result.assert_outcomes(passed=1, skipped=1, errors=0)
 
 
 def test_documented_layout_runs_e2e_when_gated(pytester, monkeypatch):
-    # Given the same consumer with HA_ADDON_E2E set
+    # Given the same consumer with HA_APP_E2E set
     # When they run the whole suite
     # Then the e2e item runs instead of being skipped
-    monkeypatch.setenv("HA_ADDON_E2E", "1")
+    monkeypatch.setenv("HA_APP_E2E", "1")
     _mini_consumer(pytester)
     result = pytester.runpytest("tests", "-q")
     result.assert_outcomes(passed=2, skipped=0, errors=0)

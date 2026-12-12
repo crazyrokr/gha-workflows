@@ -1,6 +1,6 @@
-"""A mysql server the add-on under test can be pointed at.
+"""A mysql server the app under test can be pointed at.
 
-Load this module as a plugin (`pytest_plugins = ("ha_addon_e2e.mysql",)`) to
+Load this module as a plugin (`pytest_plugins = ("ha_app_e2e.mysql",)`) to
 get the session-scoped `mysql` fixture; it needs the plugin module's
 `e2e_network` fixture alongside it.
 """
@@ -55,7 +55,7 @@ class MysqlServer:
 
 @pytest.fixture(scope="session")
 def mysql(docker, e2e_network):
-    name = f"ha-addon-e2e-mysql-{os.getpid()}"
+    name = f"ha-app-e2e-mysql-{os.getpid()}"
     # Explicit pull (timeout=300, one retry): anonymous Docker Hub pulls can
     # hit rate limits, and an implicit pull inside `docker run` would fall
     # under the routine 60 s cap.

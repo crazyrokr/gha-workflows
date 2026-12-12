@@ -2,7 +2,7 @@
 
 The harness promises that every docker resource and temp directory a launch
 creates is removed on teardown — including when the container constructor
-fails halfway (companion up, add-on start or inspect failed). These tests
+fails halfway (companion up, app start or inspect failed). These tests
 fake the docker CLI to force that halfway failure and assert nothing leaks.
 """
 
@@ -14,14 +14,14 @@ import pytest
 
 # The launch module and its launch() function share a name, so the modules are
 # resolved through importlib to keep the monkeypatch targets unambiguous.
-container = import_module("ha_addon_e2e.container")
-launch_module = import_module("ha_addon_e2e.launch")
+container = import_module("ha_app_e2e.container")
+launch_module = import_module("ha_app_e2e.launch")
 
-AddonContainer = container.AddonContainer
+AppContainer = container.AppContainer
 LAUNCHED = container.LAUNCHED
 launch = launch_module.launch
 
-COMPANION_PREFIX = "ha-addon-e2e-sup-"
+COMPANION_PREFIX = "ha-app-e2e-sup-"
 
 
 @pytest.fixture(autouse=True)
@@ -31,12 +31,12 @@ def _fresh_launch_registry():
     LAUNCHED.clear()
 
 
-def _fake_docker(calls, fail_on_addon_run):
+def _fake_docker(calls, fail_on_app_run):
     def fake_run(cmd, *args, **kwargs):
         cmd = list(cmd)
         calls.append(cmd)
         name = cmd[cmd.index("--name") + 1] if "--name" in cmd else ""
-        if cmd[:3] == ["docker", "run", "-d"] and fail_on_addon_run(name):
+        if cmd[:3] == ["docker", "run", "-d"] and fail_on_app_run(name):
             raise subprocess.CalledProcessError(1, cmd, stderr="boom")
         if cmd[:2] == ["docker", "inspect"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="172.99.99.99\n",
@@ -50,11 +50,11 @@ def _name(cmd):
     return cmd[cmd.index("--name") + 1] if "--name" in cmd else ""
 
 
-def _addon_run(calls):
+def _app_run(calls):
     runs = [c for c in calls
             if c[:3] == ["docker", "run", "-d"]
             and not _name(c).startswith(COMPANION_PREFIX)]
-    assert len(runs) == 1, f"expected exactly one add-on run; calls: {calls}"
+    assert len(runs) == 1, f"expected exactly one app run; calls: {calls}"
     return runs[0]
 
 
@@ -63,9 +63,9 @@ def _port_args(cmd):
 
 
 def test_container_ctor_failure_removes_companion(monkeypatch, tmp_path):
-    # Given a docker CLI whose add-on `docker run` fails after the
+    # Given a docker CLI whose app `docker run` fails after the
     # fake-supervisor companion started
-    # When AddonContainer is constructed
+    # When AppContainer is constructed
     # Then the companion is force-removed and the error propagates
     calls = []
     monkeypatch.setattr(
@@ -73,7 +73,7 @@ def test_container_ctor_failure_removes_companion(monkeypatch, tmp_path):
         _fake_docker(calls, lambda name: not name.startswith(COMPANION_PREFIX)))
     monkeypatch.setattr(time, "sleep", lambda seconds: None)
     with pytest.raises(subprocess.CalledProcessError):
-        AddonContainer("img", "net", tmp_path, tmp_path / "vol", {},
+        AppContainer("img", "net", tmp_path, tmp_path / "vol", {},
                        ports=(2368, 2369))
     removals = [c for c in calls if c[:3] == ["docker", "rm", "-f"]]
     assert any(c[3].startswith(COMPANION_PREFIX) for c in removals), \
@@ -101,7 +101,7 @@ def test_launch_registers_cleanup_before_construction(monkeypatch, tmp_path):
     monkeypatch.setattr(subprocess, "run",
                         _fake_docker(calls, lambda name: False))
     monkeypatch.setattr(launch_module.tempfile, "mkdtemp", fake_mkdtemp)
-    monkeypatch.setattr(launch_module, "AddonContainer", broken_container)
+    monkeypatch.setattr(launch_module, "AppContainer", broken_container)
     with pytest.raises(RuntimeError):
         launch("img", "net", {}, addfinalizer=finalizers.append,
                ports=(2368, 2369))
@@ -123,10 +123,10 @@ def test_launch_publishes_requested_ports_loopback(monkeypatch, tmp_path):
     launch("img", "net", {}, addfinalizer=lambda finalizer: None,
            ports=(2368, 2369), data_dir=tmp_path, volume=tmp_path / "vol",
            wait=False)
-    addon_run = _addon_run(calls)
-    assert "-p" in addon_run and all(
-        arg.startswith("127.0.0.1::") for arg in _port_args(addon_run))
-    assert {arg.split("::")[1] for arg in _port_args(addon_run)} == {"2368", "2369"}
+    app_run = _app_run(calls)
+    assert "-p" in app_run and all(
+        arg.startswith("127.0.0.1::") for arg in _port_args(app_run))
+    assert {arg.split("::")[1] for arg in _port_args(app_run)} == {"2368", "2369"}
 
 
 def test_created_dirs_are_world_traversable(monkeypatch, tmp_path):
@@ -155,7 +155,7 @@ def test_created_dirs_are_world_traversable(monkeypatch, tmp_path):
 
 def test_container_requires_a_port_to_publish(monkeypatch, tmp_path):
     # Given a caller that asks for no published ports at all
-    # When AddonContainer is constructed
+    # When AppContainer is constructed
     # Then it fails before starting anything, because wait_ready would
     # otherwise have no port to poll
     calls = []
@@ -163,12 +163,12 @@ def test_container_requires_a_port_to_publish(monkeypatch, tmp_path):
                         _fake_docker(calls, lambda name: False))
     monkeypatch.setattr(time, "sleep", lambda seconds: None)
     with pytest.raises(ValueError):
-        AddonContainer("img", "net", tmp_path, tmp_path / "vol", {}, ports=())
+        AppContainer("img", "net", tmp_path, tmp_path / "vol", {}, ports=())
     assert calls == [], "no container may start without a published port"
 
 
 def test_launch_requires_explicit_options(monkeypatch, tmp_path):
-    # Given a caller that has no add-on options to pass
+    # Given a caller that has no app options to pass
     # When launch() is called with options=None
     # Then it fails loudly instead of writing a "null" options file the
     # fake supervisor would serve as the literal string "null"

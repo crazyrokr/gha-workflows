@@ -1,4 +1,4 @@
-"""The add-on container and its fake-Supervisor companion."""
+"""The app container and its fake-Supervisor companion."""
 
 import http.client
 import json
@@ -10,7 +10,7 @@ import uuid
 from collections import namedtuple
 from pathlib import Path
 
-from ha_addon_e2e.supervisor import FAKE_SUPERVISOR_JS
+from ha_app_e2e.supervisor import FAKE_SUPERVISOR_JS
 
 LAUNCHED = []
 
@@ -27,18 +27,18 @@ _OPENER = urllib.request.build_opener(
 )
 
 
-class AddonContainer:
+class AppContainer:
     def __init__(self, image, network, data_dir, volume, options, ports):
         self.ports = tuple(ports)
         if not self.ports:
-            raise ValueError("AddonContainer needs at least one port to publish")
-        self.name = f"ha-addon-e2e-{uuid.uuid4().hex}"
-        self.supervisor_name = f"ha-addon-e2e-sup-{uuid.uuid4().hex}"
+            raise ValueError("AppContainer needs at least one port to publish")
+        self.name = f"ha-app-e2e-{uuid.uuid4().hex}"
+        self.supervisor_name = f"ha-app-e2e-sup-{uuid.uuid4().hex}"
         self.image = image
         self.data_dir = Path(data_dir)
         self.volume = Path(volume)
         self.set_options(options)
-        # The base image's bashio reads the add-on options from the
+        # The base image's bashio reads the app options from the
         # Supervisor API (GET /addons/self/options/config), not from the
         # file, so every container gets a companion that serves the mounted
         # options.json under the hostname `supervisor`. It is read per
@@ -57,20 +57,20 @@ class AddonContainer:
                 capture_output=True, text=True, timeout=60, check=True,
             ).stdout.strip()
             time.sleep(1)
-            # The real add-on runs with tmpfs /tmp (config.yaml); plain docker
+            # The real app runs with tmpfs /tmp (config.yaml); plain docker
             # run would keep bashio's /tmp/.bashio options cache across
             # `docker restart`, so a restart would not pick up new options.
-            addon_run = [
+            app_run = [
                 "docker", "run", "-d", "--name", self.name, "--network", network,
                 "--tmpfs", "/tmp",
                 "--add-host", f"supervisor:{supervisor_ip}",
                 "-v", f"{self.data_dir}:/data", "-v", f"{self.volume}:/config",
             ]
             for port in self.ports:
-                addon_run += ["-p", f"127.0.0.1::{port}"]
-            addon_run.append(image)
+                app_run += ["-p", f"127.0.0.1::{port}"]
+            app_run.append(image)
             subprocess.run(
-                addon_run,
+                app_run,
                 capture_output=True, text=True, timeout=120, check=True,
             )
         except Exception:

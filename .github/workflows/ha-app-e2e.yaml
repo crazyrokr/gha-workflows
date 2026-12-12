@@ -4,12 +4,12 @@ on:
   workflow_call:
     inputs:
       e2e_dir:
-        description: Directory holding the add-on's Docker e2e tests
+        description: Directory holding the app's Docker e2e tests
         required: false
         type: string
         default: "tests/e2e"
       requirements:
-        description: Requirements file that installs pytest and the ha-addon-e2e harness
+        description: Requirements file that installs pytest and the ha-app-e2e harness
         required: false
         type: string
         default: "tests/requirements.txt"
@@ -63,5 +63,5 @@ jobs:
         if: steps.detect.outputs.has_e2e == 'true'
         env:
           E2E_DIR: ${{ inputs.e2e_dir }}
-          HA_ADDON_E2E: "1"
+          HA_APP_E2E: "1"
         run: python -m pytest "${E2E_DIR}" -v
