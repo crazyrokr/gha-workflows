@@ -1,0 +1,38 @@
+name: Test ha-addon-e2e
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - "ha-addon-e2e/**"
+  pull_request:
+    branches:
+      - master
+    paths:
+      - "ha-addon-e2e/**"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test the package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Install the package and pytest
+        run: python -m pip install --disable-pip-version-check -e ha-addon-e2e pytest
+
+      - name: Run the package tests
+        run: python -m pytest ha-addon-e2e/tests -v
