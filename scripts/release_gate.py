@@ -1,4 +1,4 @@
-"""release_gate — decision gate for the Renovate-triggered auto-release workflow.
+"""release_gate - decision gate for the Renovate-triggered auto-release workflow.
 
 Reads a JSON dump of all open PRs (``gh pr list --json ...`` plus per-PR
 ``files`` and ``diff``) and decides whether enough eligible, green Renovate
@@ -29,7 +29,7 @@ _IMAGE_REF_RE = re.compile(r"([^\s@:]+(?:/[^\s@:]+)*)(?::([^\s@:]+))?(?:@(sha256
 _DIFF_GIT_RE = re.compile(r"^diff --git a/(.*?) b/(.*)$")
 _LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]*\)")
 _SEPARATOR_CELL_RE = re.compile(r":?-{3,}:?")
-_DOCKERFILE_FROM_RE = re.compile(r"(?i)^\s*FROM\s+(\S+)")
+_DOCKERFILE_FROM_RE = re.compile(r"(?i)^\s*FROM\s+(?:--\S+\s+)*(\S+)")
 _BUILD_YAML_VALUE_RE = re.compile(r"^\s*[\w-]+:\s*[\"']?([^\"'\s]+)[\"']?\s*$")
 _CONFIG_IMAGE_RE = re.compile(r"^\s*image:\s*[\"']?([^\"'\s]+)[\"']?\s*$")
 _JSON_STRING_RE = re.compile(r'"([^"]+)"')
@@ -64,11 +64,18 @@ def parse_image_ref(ref):
     return m.group(1), m.group(2), m.group(3)
 
 
-def looks_like_image_ref(ref):
-    """True for registry-qualified image references (repo has a dotted host)."""
+def looks_like_image_ref(ref, strong_context=False):
+    """True for image references.
+
+    In strong contexts (Dockerfile FROM lines, image:/build_from values) the
+    token is an image ref by position, so single-segment Docker Hub official
+    names (python:3.12) qualify when tagged or digested. Elsewhere the
+    registry host must be explicit (dotted first segment)."""
     repo, tag, digest = parse_image_ref(ref)
-    if not repo or "/" not in repo or not (tag or digest):
+    if not repo or not (tag or digest):
         return False
+    if "/" not in repo:
+        return strong_context
     first = repo.split("/")[0]
     return "." in first or ":" in first
 
@@ -143,7 +150,7 @@ def parse_diff(diff_text):
 def image_refs_in_line(path, line):
     """Image references carried by one changed line of an allowlisted file."""
     name = path.rsplit("/", 1)[-1]
-    refs = []
+    strong = True
     if name == "Dockerfile":
         m = _DOCKERFILE_FROM_RE.match(line)
         refs = [m.group(1)] if m else []
@@ -155,7 +162,10 @@ def image_refs_in_line(path, line):
         refs = [m.group(1)] if m else []
     elif path == ".github/docker-lock.json":
         refs = _JSON_STRING_RE.findall(line)
-    return [r for r in refs if looks_like_image_ref(r)]
+        strong = False
+    else:
+        refs, strong = [], False
+    return [r for r in refs if looks_like_image_ref(r, strong_context=strong)]
 
 
 def allowlisted_paths(addon):
@@ -314,6 +324,8 @@ def decide(prs, *, regex, min_count, addon, base_branch, current_version, tag_ex
     """
     if not isinstance(prs, list):
         raise ValueError("pr list must be a JSON array")
+    if any(not isinstance(pr, dict) for pr in prs):
+        raise ValueError("every PR entry must be a JSON object")
     if int(min_count) < 1:
         raise ValueError("min-count must be >= 1")
     if not addon or not base_branch or not current_version:
@@ -352,7 +364,7 @@ def decide(prs, *, regex, min_count, addon, base_branch, current_version, tag_ex
 
     if not tag_exists:
         action = "finish"
-        reason = f"version {current_version} has no tag — finish the pending release"
+        reason = f"version {current_version} has no tag - finish the pending release"
     elif blocked_reasons:
         action = "none"
         reason = f"{len(blocked_reasons)} in-scope PR(s) blocked: " + "; ".join(blocked_reasons)

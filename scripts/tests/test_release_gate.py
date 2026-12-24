@@ -1,4 +1,4 @@
-"""Tests for scripts.release_gate — the Renovate auto-release decision gate.
+"""Tests for scripts.release_gate - the Renovate auto-release decision gate.
 
 Fixtures mirror real shapes observed in ha-obsidian: Renovate-as-GitHub-App
 author (app/renovate), suffix image tags (v1.15.1-ls154), docker-lock.json
@@ -71,7 +71,7 @@ def default_diff():
 def renovate_body(packages):
     rows = "".join(
         f"| [{p}](https://redirect.github.com/linuxserver/example) | final | patch "
-        f"| `v1.15.1-ls154` → `v1.15.1-ls156` |\n"
+        f"| `v1.15.1-ls154` -> `v1.15.1-ls156` |\n"
         for p in packages
     )
     return (
@@ -345,12 +345,25 @@ class IneligibleTests(unittest.TestCase):
         # Then only the first table counts and the PR is a candidate
         self.assertEqual(class_of(result, 1), "candidate")
 
+    def test_real_renovate_arrow_in_table_accepted(self):
+        # Given a table whose Change column uses the real U+2192 arrow
+        arrow = "\u2192"
+        pr = make_pr(body=(
+            "| Package | Type | Update | Change |\n"
+            "|---|---|---|---|\n"
+            f"| [{OBSIDIAN}](https://redirect.github.com/linuxserver/example) "
+            f"| final | patch | `v1.15.1-ls154` {arrow} `v1.15.1-ls156` |\n"))
+        # When the gate decides
+        result = run_decide([pr])
+        # Then the non-ASCII arrow in the body does not break table parsing
+        self.assertEqual(class_of(result, 1), "candidate")
+
     def test_plain_text_package_cell_stripped_and_matched(self):
         # Given a table whose Package cell is plain text (no markdown link)
         pr = make_pr(body=(
             "| Package | Type | Update | Change |\n"
             "|---|---|---|---|\n"
-            f"| {OBSIDIAN} | final | patch | `v1.15.1-ls154` → `v1.15.1-ls156` |\n"
+            f"| {OBSIDIAN} | final | patch | `v1.15.1-ls154` -> `v1.15.1-ls156` |\n"
         ))
         # When the gate decides
         result = run_decide([pr])
@@ -432,6 +445,40 @@ class UpdateTypeTests(unittest.TestCase):
         # When the gate decides with minor allowed
         result = run_decide([pr], allowed_update_types=("minor",))
         # Then it classifies as minor and is a candidate
+        self.assertEqual(class_of(result, 1), "candidate")
+
+    def test_dockerhub_official_minor_bump(self):
+        # Given a Docker Hub official image bump python:3.12 -> python:3.13
+        pr = make_pr(diff=dockerfile_diff("python:3.12", "python:3.13"),
+                     body=renovate_body(["python"]))
+        # When the gate decides with only minor allowed
+        result = run_decide([pr], regex=r"^python$", allowed_update_types=("minor",))
+        # Then it classifies as minor and releases
+        self.assertEqual(class_of(result, 1), "candidate")
+        self.assertEqual(result["action"], "release")
+
+    def test_dockerhub_official_digest_only_bump(self):
+        # Given alpine:3.19 with a digest-only change
+        pr = make_pr(diff=dockerfile_diff("alpine:3.19@sha256:aaaa", "alpine:3.19@sha256:bbbb"),
+                     body=renovate_body(["alpine"]))
+        # When the gate decides with only digest allowed
+        result = run_decide([pr], regex=r"^alpine$", allowed_update_types=("digest",))
+        # Then it classifies as digest and is a candidate
+        self.assertEqual(class_of(result, 1), "candidate")
+
+    def test_platform_flag_from_line_parsed(self):
+        # Given a FROM line carrying a --platform flag
+        pr = make_pr(diff=(
+            "diff --git a/obsidian/Dockerfile b/obsidian/Dockerfile\n"
+            "index 1111111..2222222 100644\n"
+            "--- a/obsidian/Dockerfile\n"
+            "+++ b/obsidian/Dockerfile\n"
+            "@@ -1 +1 @@\n"
+            f"-FROM --platform=$BUILDPLATFORM {OLD_REF}\n"
+            f"+FROM --platform=$BUILDPLATFORM {NEW_REF}\n"))
+        # When the gate decides
+        result = run_decide([pr])
+        # Then the flag token is skipped and the image ref parsed
         self.assertEqual(class_of(result, 1), "candidate")
 
     def test_patch_component_bump(self):
@@ -581,6 +628,13 @@ class ValidationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             run_decide([make_pr()], allowed_update_types=("patched",))
 
+    def test_non_object_pr_entry_rejected(self):
+        # Given a PR list containing a non-object entry
+        # When the gate decides
+        # Then it raises (CLI maps this to exit 2)
+        with self.assertRaises(ValueError):
+            run_decide(["not-a-dict"])
+
 
 class CliTests(unittest.TestCase):
     def write_pr_list(self, prs):
@@ -643,6 +697,14 @@ class CliTests(unittest.TestCase):
         # When the CLI runs
         code, _ = self.run_main(args)
         # Then it exits 2
+        self.assertEqual(code, 2)
+
+    def test_cli_non_object_pr_entry_exits_two(self):
+        # Given a JSON array whose entries are not objects
+        path = self.write_pr_list(["not-a-dict"])
+        # When the CLI runs
+        code, _ = self.run_main(self.base_args(path))
+        # Then it exits 2 (bad input), not 1
         self.assertEqual(code, 2)
 
     def test_cli_bad_regex_exits_two(self):
