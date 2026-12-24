@@ -55,7 +55,7 @@ class FakeGh:
         self.push_perm = "true"
         self.pr_views = {}
         self.pr_comments = {}
-        self.issues = []
+        self.issue_titles = []
         self.created_issues = []
         self.run_list_pages = []
         self.run_watch_rc = 0
@@ -83,7 +83,13 @@ class FakeGh:
             key = (parts[1], parts[4])
             if key not in self.package_tags:
                 return CommandResult(1, "", "gh: Not Found (HTTP 404)")
-            return CommandResult(0, json.dumps(self.package_tags[key]), "")
+            pages = self.package_tags[key]
+            if pages and not isinstance(pages[0], list):
+                pages = [pages]
+            # gh --paginate emits one JSON array per page, concatenated
+            body = "".join(json.dumps(
+                [{"metadata": {"container": {"tags": page}}}]) for page in pages)
+            return CommandResult(0, body, "")
         if area == "pr" and argv[2] == "view":
             number = int(argv[3])
             fields = argv[argv.index("--json") + 1]
@@ -104,13 +110,15 @@ class FakeGh:
             return CommandResult(0, "ok\n", "")
         if area == "issue" and argv[2] == "list":
             search = argv[argv.index("--search") + 1]
-            found = [{"number": 1}] if any(search in body for body in self.issues) else []
+            token = search.replace(" in:title", "").strip()
+            found = [{"number": 1}] if any(token in t for t in self.issue_titles) else []
             return CommandResult(0, json.dumps(found), "")
         if area == "issue" and argv[2] == "create":
+            title = argv[argv.index("--title") + 1]
             with open(argv[argv.index("--body-file") + 1], encoding="utf-8") as handle:
                 body = handle.read()
-            self.issues.append(body)
-            self.created_issues.append(body)
+            self.issue_titles.append(title)
+            self.created_issues.append({"title": title, "body": body})
             return CommandResult(0, "https://github.com/acme/repo/issues/1\n", "")
         if area == "run" and argv[2] == "list":
             if not self.run_list_pages:
@@ -166,7 +174,8 @@ def junit_xml(cases):
 class RunnerFixture:
     """Real git repo + bare remote + decision JSON + injected fakes."""
 
-    def make_repo(self, version="1.0.0", config_extra="", image="ghcr.io/acme/obsidian"):
+    def make_repo(self, version="1.0.0", config_extra="",
+                  image="ghcr.io/acme/obsidian", tag=True):
         self.tmp = tempfile.mkdtemp(prefix="release-runner-")
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.remote = os.path.join(self.tmp, "remote.git")
@@ -183,6 +192,9 @@ class RunnerFixture:
         git("commit", "-m", "initial", cwd=self.repo)
         git("push", "-u", "origin", "main", cwd=self.repo)
         self.base_sha = git("rev-parse", "HEAD", cwd=self.repo)
+        if tag:
+            git("tag", version, cwd=self.repo)
+            git("push", "origin", version, cwd=self.repo)
         self.handoff_dir = os.path.join(self.tmp, "handoff")
         self.summary_path = os.path.join(self.tmp, "step-summary.md")
         self.output_path = os.path.join(self.tmp, "github-output.txt")
@@ -483,8 +495,7 @@ class PrepareTests(RunnerFixture, unittest.TestCase):
 
     def test_resume_tag_equals_head_still_releases(self):
         # Given the previous release completed: tag V sits exactly on HEAD
-        git("tag", "1.0.0", cwd=self.repo)
-        git("push", "origin", "1.0.0", cwd=self.repo)
+        # (make_repo already tagged 1.0.0 on the base commit)
         gh = FakeGh()
         for number in (1, 2):
             gh.view(number, oid=self.pr_oids[number])
@@ -528,6 +539,34 @@ class PrepareTests(RunnerFixture, unittest.TestCase):
         self.assertEqual(git("rev-parse", "1.0.1^{commit}", cwd=self.repo), bump_sha)
         self.assertIn("refs/tags/1.0.1", git("ls-remote", self.remote))
 
+    def test_release_action_with_missing_tag_routes_to_finish(self):
+        # Given a stale decision: action release, but the current version
+        # 1.0.1 is already on base without its tag (a previous publish pushed
+        # but never tagged)
+        self.write_config("1.0.1")
+        git("add", "-A", cwd=self.repo)
+        git("commit", "-m", "chore: bump version up", cwd=self.repo)
+        bump_sha = git("rev-parse", "HEAD", cwd=self.repo)
+        git("push", "origin", "main", cwd=self.repo)
+        gh = FakeGh()
+        for number in (1, 2):
+            gh.view(number, oid=self.pr_oids[number])
+        gh.run_list_pages = [[{"databaseId": 5, "status": "completed",
+                               "conclusion": "success"}]]
+        gh.package_tags = {("acme", "obsidian"): ["1.0.1"]}
+        self.write_decision("release", [
+            {"number": 1, "headOid": self.pr_oids[1]},
+            {"number": 2, "headOid": self.pr_oids[2]},
+        ])
+        # When prepare cross-checks the tag before bumping
+        runner = self.make_runner("prepare", gh=gh)
+        code, err = self.run_subcommand(runner)
+        # Then it finishes the pending release instead of burying it under a
+        # new bump: base unchanged, tag lands on the existing bump commit
+        self.assertEqual(code, 0, err)
+        self.assertEqual(git("rev-parse", "main", cwd=self.repo), bump_sha)
+        self.assertEqual(git("rev-parse", "1.0.1^{commit}", cwd=self.repo), bump_sha)
+
     def test_step_summary_written(self):
         # Given a green prepare
         gh = FakeGh()
@@ -550,9 +589,7 @@ class FinishPathTests(RunnerFixture, unittest.TestCase):
     def setUp(self):
         # Given version 1.0.1 on base with its bump commit NOT at HEAD
         # (the auto-locker pushed a non-version config edit on top)
-        self.make_repo(version="1.0.0")
-        git("tag", "1.0.0", cwd=self.repo)
-        git("push", "origin", "1.0.0", cwd=self.repo)
+        self.make_repo(version="1.0.0")  # tags 1.0.0 on the base commit
         self.write_config("1.0.1")
         git("add", "-A", cwd=self.repo)
         git("commit", "-m", "chore: bump version up", cwd=self.repo)
@@ -599,7 +636,8 @@ class FinishPathTests(RunnerFixture, unittest.TestCase):
         self.assertEqual(code, EXIT_ABORT)
         self.assertIn("image", err.lower())
         self.assertEqual(len(gh.created_issues), 1)
-        self.assertIn("ha-addon-auto-release:failure:1.0.1:", gh.created_issues[0])
+        self.assertIn("ha-addon-auto-release:failure:1.0.1:",
+                      gh.created_issues[0]["body"])
         self.assertEqual(git("tag", "-l", "1.0.1", cwd=self.repo), "")
 
     def test_finish_red_cicd_aborts_loud(self):
@@ -768,10 +806,23 @@ class PublishTests(RunnerFixture, unittest.TestCase):
         self.assertEqual(code, EXIT_ABORT)
         self.assertEqual(len(gh.created_issues), 1)
         marker = "ha-addon-auto-release:failure:1.0.1:"
-        self.assertIn(marker, gh.created_issues[0])
+        self.assertIn(marker, gh.created_issues[0]["body"])
+        self.assertIn("ha-addon-auto-release failure 1.0.1",
+                      gh.created_issues[0]["title"])
         self.assertEqual(len(gh.pr_comments.get(1, [])), 1)
         self.assertEqual(len(gh.pr_comments.get(2, [])), 1)
         self.assertIn(marker, gh.pr_comments[1][0])
+
+    def test_image_check_handles_multi_page_package_versions(self):
+        # Given a package whose versions span two gh api --paginate pages
+        # (gh applies --jq per page, so the raw stream is concatenated arrays)
+        gh = self.green_publish_gh()
+        gh.package_tags = {("acme", "obsidian"): [["0.9.0"], ["1.0.1"]]}
+        # When publish verifies the image tag
+        runner = self.make_runner("publish", gh=gh, git_runner=GitRunner())
+        code, err = self.run_subcommand(runner)
+        # Then the tag on the second page is found and publish succeeds
+        self.assertEqual(code, 0, err)
 
     def test_arch_expansion_checks_every_arch(self):
         # Given a base whose image carries {arch} plus an arch list, so the
@@ -792,6 +843,38 @@ class PublishTests(RunnerFixture, unittest.TestCase):
         self.assertIn("orgs/acme/packages/container/obsidian-amd64/versions", names)
         self.assertIn("orgs/acme/packages/container/obsidian-aarch64/versions", names)
 
+    def test_arch_inline_flow_list_expands(self):
+        # Given the arch list written inline: arch: [amd64, aarch64]
+        self.make_repo(image="ghcr.io/acme/obsidian-{arch}",
+                       config_extra="arch: [amd64, aarch64]\n")
+        self.pr_oids = {1: self.add_pr(1), 2: self.add_pr(2)}
+        self.gh, self.handoff = self.prepare_release()
+        gh = self.green_publish_gh()
+        gh.package_tags = {("acme", "obsidian-amd64"): ["1.0.1"],
+                           ("acme", "obsidian-aarch64"): ["1.0.1"]}
+        # When publish expands {arch}
+        runner = self.make_runner("publish", gh=gh, git_runner=GitRunner())
+        code, err = self.run_subcommand(runner)
+        # Then the flow list is parsed and both arches are checked
+        self.assertEqual(code, 0, err)
+        names = [c[2] for c in gh.calls if c[1] == "api" and "/packages/" in c[2]]
+        self.assertIn("orgs/acme/packages/container/obsidian-amd64/versions", names)
+        self.assertIn("orgs/acme/packages/container/obsidian-aarch64/versions", names)
+
+    def test_unparseable_arch_list_fails_closed(self):
+        # Given an arch: value that is neither a block nor a flow list
+        self.make_repo(image="ghcr.io/acme/obsidian-{arch}",
+                       config_extra="arch: amd64\n")
+        self.pr_oids = {1: self.add_pr(1), 2: self.add_pr(2)}
+        self.gh, self.handoff = self.prepare_release()
+        gh = self.green_publish_gh()
+        # When publish verifies images
+        runner = self.make_runner("publish", gh=gh, git_runner=GitRunner())
+        code, err = self.run_subcommand(runner)
+        # Then it fails closed instead of silently checking amd64 only
+        self.assertEqual(code, EXIT_ABORT)
+        self.assertIn("arch", err)
+
     def test_loud_path_run_twice_creates_issue_once(self):
         # Given a failure report already exists for this version + heads
         gh = self.green_publish_gh()
@@ -806,11 +889,19 @@ class PublishTests(RunnerFixture, unittest.TestCase):
         self.assertEqual(len(gh.created_issues), 1)
         self.assertEqual(len(gh.pr_comments.get(1, [])), 1)
         self.assertEqual(len(gh.pr_comments.get(2, [])), 1)
+        # and dedupe searched on the searchable title token, not the HTML marker
+        searches = [c for c in gh.calls if c[:3] == ["gh", "issue", "list"]]
+        self.assertEqual(len(searches), 2)
+        for call in searches:
+            search = call[call.index("--search") + 1]
+            self.assertIn("in:title", search)
+            self.assertIn("ha-addon-auto-release failure 1.0.1", search)
+            self.assertNotIn("<!--", search)
 
 
 class FinishTests(RunnerFixture, unittest.TestCase):
     def setUp(self):
-        self.make_repo()
+        self.make_repo(tag=False)
         self.pr_oids = {1: self.add_pr(1)}
         self.write_decision("release", [{"number": 1, "headOid": self.pr_oids[1]}])
 
@@ -839,6 +930,22 @@ class FinishTests(RunnerFixture, unittest.TestCase):
         with open(self.summary_path, encoding="utf-8") as handle:
             self.assertIn("1.0.0", handle.read())
 
+    def test_finish_sees_tags_that_exist_only_on_the_remote(self):
+        # Given the version's tag exists only on the remote (fresh runner)
+        git("--git-dir=" + self.remote, "update-ref", "refs/tags/1.0.0",
+            self.base_sha)
+        git_runner = GitRunner()
+        # When finish runs
+        runner = self.make_runner("finish", gh=FakeGh(), git_runner=git_runner,
+                                  pushed_sha=self.base_sha)
+        code, err = self.run_subcommand(runner)
+        # Then the fetch surfaces the remote tag and it is never recreated
+        self.assertEqual(code, 0, err)
+        self.assertTrue(any("fetch" in call for call in git_runner.calls))
+        self.assertEqual([c for c in git_runner.calls if "tag" in c], [])
+        self.assertEqual(git("rev-parse", "1.0.0^{commit}", cwd=self.repo),
+                         self.base_sha)
+
     def test_finish_existing_tag_is_never_moved(self):
         # Given the version's tag already exists on another commit
         git("tag", "1.0.0", cwd=self.repo)
@@ -862,12 +969,15 @@ class VerifyE2eTests(RunnerFixture, unittest.TestCase):
                       handle)
         return path
 
-    def run_verify(self, junit, manifest=None, e2e_dir="tests/e2e", rc=0):
+    def run_verify(self, junit, manifest=None, e2e_dir="tests/e2e", rc=0,
+                   junit_xml=None):
         if e2e_dir is not None:
             os.makedirs(os.path.join(self.repo, e2e_dir), exist_ok=True)
         pytest_stub = FakePytest(junit, rc=rc)
         args = self.make_args("verify-e2e", manifest=manifest,
-                              e2e_dir=e2e_dir if e2e_dir else "tests/e2e")
+                              e2e_dir=e2e_dir if e2e_dir else "tests/e2e",
+                              junit_xml=junit_xml or os.path.join(self.tmp,
+                                                                   "junit.xml"))
         runner = ReleaseRunner(args, runner=pytest_stub, git=GitRunner(),
                                sleep=self.sleeps.append, env=self.env)
         from scripts.release_runner import ReleaseAbort
@@ -938,6 +1048,17 @@ class VerifyE2eTests(RunnerFixture, unittest.TestCase):
         code, err = self.run_verify(junit, manifest=self.write_manifest(deps=("mysql",)))
         # Then xfail/skipped never counts as a covering pass
         self.assertEqual(code, EXIT_ABORT)
+
+    def test_junit_parent_dir_is_created(self):
+        # Given the junit report path lives in a directory that does not exist
+        # on the e2e runner (e.g. the default under the handoff dir)
+        junit = junit_xml([("test_ingress", "passed", [("feature", "ingress")])])
+        path = os.path.join(self.tmp, "no-such-dir", "junit.xml")
+        # When verify-e2e runs
+        code, err = self.run_verify(junit, junit_xml=path)
+        # Then the parent directory is created and verification proceeds
+        self.assertEqual(code, 0, err)
+        self.assertTrue(os.path.exists(path))
 
     def test_pytest_failure_fails(self):
         # Given pytest itself exits nonzero

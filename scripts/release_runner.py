@@ -60,7 +60,7 @@ CICD_APPEAR_POLL_ATTEMPTS = 12
 CICD_APPEAR_POLL_SLEEP_SECONDS = 10
 
 _IMAGE_LINE_RE = re.compile(r'^image:\s*["\']?([^"\'\s#]+)')
-_ARCH_KEY_RE = re.compile(r"^arch:\s*$")
+_ARCH_KEY_RE = re.compile(r"^arch:\s*(.*)$")
 _ARCH_ITEM_RE = re.compile(r"^\s*-\s*(\S+)\s*$")
 
 CommandResult = namedtuple("CommandResult", "returncode stdout stderr")
@@ -240,6 +240,13 @@ class ReleaseRunner:
             raise ReleaseAbort(
                 f"decision action {action!r} does not authorize a release")
         self._require_push_token()
+        self.git.run(self.args.repo,
+                     ["fetch", "origin", self.args.base, "+refs/tags/*:refs/tags/*"])
+        if not self._tag_exists(self._version()):
+            # Defensive: a stale decision claiming release while the current
+            # version is untagged must not bury a broken version under a new
+            # bump - finish the pending release instead.
+            return self._finish_pending(decision)
         policy = decision.get("policy") or {}
         candidates = decision.get("candidates") or []
         if not candidates:
@@ -252,8 +259,6 @@ class ReleaseRunner:
         if not to_merge:
             return self._finish_pending(decision)
 
-        self.git.run(self.args.repo,
-                     ["fetch", "origin", self.args.base, "+refs/tags/*:refs/tags/*"])
         base_sha = self.git.out(self.args.repo, ["rev-parse", f"origin/{self.args.base}"])
         self.git.run(self.args.repo, ["config", "user.name", self.args.author_name])
         self.git.run(self.args.repo, ["config", "user.email", self.args.author_email])
@@ -329,6 +334,8 @@ class ReleaseRunner:
     def _finish_pending(self, decision):
         """Resume path: the current version is on base but untagged."""
         self._require_push_token()
+        self.git.run(self.args.repo,
+                     ["fetch", "origin", self.args.base, "+refs/tags/*:refs/tags/*"])
         version = self._version()
         bump_commit = self._find_version_commit(version)
         if not bump_commit:
@@ -393,26 +400,46 @@ class ReleaseRunner:
 
     def _image_refs(self, config_text):
         image = None
-        archs = []
+        archs = None
         in_arch = False
         for line in config_text.splitlines():
-            if _ARCH_KEY_RE.match(line):
-                in_arch = True
+            arch_key = _ARCH_KEY_RE.match(line)
+            if arch_key:
+                value = (arch_key.group(1) or "").strip()
+                if not value:
+                    in_arch = True
+                    archs = []
+                elif value.startswith("[") and value.endswith("]"):
+                    archs = [item.strip().strip("\"'")
+                             for item in value[1:-1].split(",") if item.strip()]
+                    if not archs:
+                        raise ReleaseAbort(
+                            f"arch: flow list in {self.config_rel} is empty")
+                else:
+                    raise ReleaseAbort(
+                        f"cannot parse arch: value {value!r} in "
+                        f"{self.config_rel} - expected a block or flow list")
                 continue
             if in_arch:
                 item = _ARCH_ITEM_RE.match(line)
                 if item:
-                    archs.append(item.group(1))
+                    archs.append(item.group(1).strip("\"'"))
                     continue
                 in_arch = False
+                if not archs:
+                    raise ReleaseAbort(
+                        f"arch: key in {self.config_rel} has no list items")
             if not line.startswith((" ", "\t")):
                 match = _IMAGE_LINE_RE.match(line)
                 if match:
                     image = match.group(1)
+        if in_arch and not archs:
+            raise ReleaseAbort(
+                f"arch: key in {self.config_rel} has no list items")
         if not image:
             raise ReleaseAbort(f"no top-level image: key in {self.config_rel}")
         if "{arch}" in image:
-            return [image.replace("{arch}", arch or "amd64")
+            return [image.replace("{arch}", arch)
                     for arch in (archs or ["amd64"])]
         return [image]
 
@@ -424,16 +451,12 @@ class ReleaseRunner:
                 f"tags can be checked from CI")
         owner, _, name = rest.partition("/")
         name = name.partition(":")[0]
-        jq = "[.[] | .metadata.container.tags[]?]"
         for kind in ("orgs", "users"):
             result = self.runner.run(
                 ["gh", "api", f"{kind}/{owner}/packages/container/{name}/versions",
-                 "--paginate", "--jq", jq])
+                 "--paginate"])
             if result.returncode == 0:
-                try:
-                    return tag in json.loads(result.stdout)
-                except ValueError:
-                    return False
+                return tag in _collect_package_tags(result.stdout)
         return False
 
     def _verify_images(self, version, source_rev=None):
@@ -442,11 +465,23 @@ class ReleaseRunner:
 
     # -------------------------------------------------------------- loud path
 
-    def _failure_marker(self, version):
+    def _failure_digest(self):
         oids = sorted(str(c.get("headOid") or "")
                       for c in (self.decision.get("candidates") or []))
-        digest = hashlib.sha256("\n".join(oids).encode("utf-8")).hexdigest()[:12]
-        return f"<!-- ha-addon-auto-release:failure:{version}:{digest} -->"
+        return hashlib.sha256("\n".join(oids).encode("utf-8")).hexdigest()[:12]
+
+    def _failure_marker(self, version):
+        return (f"<!-- ha-addon-auto-release:failure:{version}:"
+                f"{self._failure_digest()} -->")
+
+    def _failure_title_token(self, version):
+        """Searchable issue-title token.
+
+        GitHub search tokenizes and strips markup-like text, so the HTML
+        body marker is not reliably findable via --search; the plain-text
+        title token is what deduplicates the hourly re-runs.
+        """
+        return f"ha-addon-auto-release failure {version} {self._failure_digest()}"
 
     def _candidate_numbers(self):
         return [c.get("number") for c in (self.decision.get("candidates") or [])
@@ -460,13 +495,15 @@ class ReleaseRunner:
         head OIDs, and anything already carrying it is skipped.
         """
         marker = self._failure_marker(version)
+        token = self._failure_title_token(version)
         body = f"{marker}\n\n{detail}\n"
         existing = self._gh_json(
-            ["gh", "issue", "list", "--state", "open", "--search", marker,
-             "--json", "number"])
+            ["gh", "issue", "list", "--state", "open",
+             "--search", f"{token} in:title", "--json", "number"])
         if not existing:
             path = self._write_body("failure-issue", body)
-            self.runner.run(["gh", "issue", "create", "--title", title,
+            self.runner.run(["gh", "issue", "create",
+                             "--title", f"{token} - {title}",
                              "--body-file", path])
         for number in self._candidate_numbers():
             comments = self._gh_json(
@@ -593,11 +630,14 @@ class ReleaseRunner:
 
     # ----------------------------------------------------------------- finish
 
-    def _tag_and_push(self, version, sha):
-        existing = self.git.run(
+    def _tag_exists(self, version):
+        check = self.git.run(
             self.args.repo, ["rev-parse", "-q", "--verify", f"refs/tags/{version}"],
             check=False)
-        if existing.returncode == 0:
+        return check.returncode == 0
+
+    def _tag_and_push(self, version, sha):
+        if self._tag_exists(version):
             return
         self.git.run(self.args.repo, ["tag", "-a", version, "-m",
                                       f"Finish {version}", sha])
@@ -605,6 +645,8 @@ class ReleaseRunner:
 
     def finish(self):
         self._load_decision()
+        self.git.run(self.args.repo,
+                     ["fetch", "origin", self.args.base, "+refs/tags/*:refs/tags/*"])
         if self.args.pushed_sha:
             version = self._version(rev=self.args.pushed_sha)
             self._tag_and_push(version, self.args.pushed_sha)
@@ -638,6 +680,9 @@ class ReleaseRunner:
                 f"e2e suite missing at {e2e_dir} - implement the e2e suite "
                 f"first; the release cannot be verified without it")
         junit = self.args.junit_xml
+        parent = os.path.dirname(junit)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         pytest_result = self.runner.run(
             [sys.executable, "-m", "pytest", e2e_dir, f"--junitxml={junit}"])
         if not os.path.exists(junit):
@@ -664,6 +709,35 @@ class ReleaseRunner:
             f"verify-e2e: {stats['tests']} passed test(s), "
             f"{len(stats['covered'])} manifest key(s) covered")
         return EXIT_OK
+
+
+def _collect_package_tags(stdout):
+    """Collect container tags from ``gh api --paginate`` output.
+
+    gh applies --jq per page, so a filtered multi-page response arrives as
+    concatenated JSON arrays; without --jq each page is one array. Parsing
+    every JSON value in the stream and flattening client-side keeps
+    packages with more than one page of versions from looking tag-less.
+    """
+    decoder = json.JSONDecoder()
+    text = stdout.strip()
+    idx = 0
+    tags = set()
+    while idx < len(text):
+        try:
+            page, idx = decoder.raw_decode(text, idx)
+        except ValueError as exc:
+            raise ReleaseAbort(
+                f"cannot parse gh api package versions output: {exc}")
+        entries = page if isinstance(page, list) else [page]
+        for entry in entries:
+            if isinstance(entry, dict):
+                container = (entry.get("metadata") or {}).get("container") or {}
+                for value in container.get("tags") or []:
+                    tags.add(str(value))
+        while idx < len(text) and text[idx].isspace():
+            idx += 1
+    return tags
 
 
 def parse_junit(path):
