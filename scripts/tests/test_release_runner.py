@@ -636,7 +636,7 @@ class FinishPathTests(RunnerFixture, unittest.TestCase):
         self.assertEqual(code, EXIT_ABORT)
         self.assertIn("image", err.lower())
         self.assertEqual(len(gh.created_issues), 1)
-        self.assertIn("ha-addon-auto-release:failure:1.0.1",
+        self.assertIn("<!-- ha-addon-auto-release:failure:obsidian:1.0.1 -->",
                       gh.created_issues[0]["body"])
         self.assertEqual(git("tag", "-l", "1.0.1", cwd=self.repo), "")
 
@@ -805,9 +805,9 @@ class PublishTests(RunnerFixture, unittest.TestCase):
         # Then the loud path fires: failure issue + comment on each merged PR
         self.assertEqual(code, EXIT_ABORT)
         self.assertEqual(len(gh.created_issues), 1)
-        marker = "ha-addon-auto-release:failure:1.0.1"
+        marker = "<!-- ha-addon-auto-release:failure:obsidian:1.0.1 -->"
         self.assertIn(marker, gh.created_issues[0]["body"])
-        self.assertIn("ha-addon-auto-release failure 1.0.1",
+        self.assertIn("ha-addon-auto-release failure obsidian 1.0.1",
                       gh.created_issues[0]["title"])
         self.assertEqual(len(gh.pr_comments.get(1, [])), 1)
         self.assertEqual(len(gh.pr_comments.get(2, [])), 1)
@@ -888,14 +888,31 @@ class PublishTests(RunnerFixture, unittest.TestCase):
         resume_runner = self.make_runner("prepare", gh=gh, git_runner=GitRunner())
         resume_runner.decision = {"candidates": []}
         resume_runner.report_failure("1.0.1", "Release 1.0.1 blocked", "cicd is red")
-        # Then the identity is version-stable and the issue is still created
-        # exactly once (candidate OIDs must not key the dedupe identity)
+        # Then the identity is add-on+version-stable and the issue is still
+        # created exactly once (candidate OIDs must not key the identity)
         self.assertEqual(len(gh.created_issues), 1)
-        self.assertIn("ha-addon-auto-release:failure:1.0.1",
+        self.assertIn("<!-- ha-addon-auto-release:failure:obsidian:1.0.1 -->",
                       gh.created_issues[0]["body"])
 
+    def test_loud_path_dedupes_per_addon(self):
+        # Given one add-on's failure was already reported for this version
+        gh = self.green_publish_gh()
+        runner_a = self.make_runner("publish", gh=gh, git_runner=GitRunner())
+        runner_a.decision = {"candidates": []}
+        runner_a.report_failure("1.0.1", "Release 1.0.1 failed", "cicd is red")
+        # When a second add-on in the same repo fails at the same version
+        runner_b = self.make_runner("publish", gh=gh, git_runner=GitRunner())
+        runner_b.args.addon = "other"
+        runner_b.decision = {"candidates": []}
+        runner_b.report_failure("1.0.1", "Release 1.0.1 failed", "cicd is red")
+        # Then each add-on's failure gets its own issue (no cross-addon
+        # collision on the repo-wide dedupe search)
+        self.assertEqual(len(gh.created_issues), 2)
+        self.assertIn("failure obsidian 1.0.1", gh.created_issues[0]["title"])
+        self.assertIn("failure other 1.0.1", gh.created_issues[1]["title"])
+
     def test_loud_path_run_twice_creates_issue_once(self):
-        # Given a failure report already exists for this version + heads
+        # Given a failure report already exists for this add-on + version
         gh = self.green_publish_gh()
         runner = self.make_runner("publish", gh=gh, git_runner=GitRunner())
         runner.decision = {"candidates": [
@@ -914,7 +931,7 @@ class PublishTests(RunnerFixture, unittest.TestCase):
         for call in searches:
             search = call[call.index("--search") + 1]
             self.assertIn("in:title", search)
-            self.assertIn("ha-addon-auto-release failure 1.0.1", search)
+            self.assertIn("ha-addon-auto-release failure obsidian 1.0.1", search)
             self.assertNotIn("<!--", search)
 
 
