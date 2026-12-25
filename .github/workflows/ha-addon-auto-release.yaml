@@ -384,7 +384,9 @@ jobs:
     needs: [gate, prepare]
     if: needs.gate.outputs.action == 'release'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # A cold pull + build of a large base image can approach the suite's own
+    # 1800s build timeout, so the job budget must stay above it.
+    timeout-minutes: 45
     # Containment boundary: this job holds no App token and no secrets. The
     # public gha-workflows checkout and the artifact download work without
     # any ambient token permissions.
