@@ -340,6 +340,8 @@ jobs:
           persist-credentials: false
 
       - name: Download the decision artifact
+        # candidates travel via the artifact deliberately (outputs must not
+        # carry PR bodies)
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release-decision
@@ -358,6 +360,9 @@ jobs:
           ADDON: ${{ inputs.addon }}
           BASE_BRANCH: ${{ needs.gate.outputs.base_branch }}
           BUMP: ${{ inputs.bump }}
+          # required on the resume path: action finish routes prepare to the
+          # runner's finish flow, which watches the cicd run before tagging
+          CICD_WORKFLOW: ${{ inputs.cicd-workflow }}
         run: |
           set -euo pipefail
           # The runner commits under its default bot identity
@@ -365,6 +370,7 @@ jobs:
           PYTHONPATH=gha-workflows python3 -m scripts.release_runner prepare \
             --repo . --addon "${ADDON}" --decision decision/decision.json \
             --base "${BASE_BRANCH}" --bump "${BUMP}" \
+            --cicd-workflow "${CICD_WORKFLOW}" \
             --handoff-dir handoff
 
       - name: Upload the release handoff
@@ -379,10 +385,10 @@ jobs:
     if: needs.gate.outputs.action == 'release'
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    # Containment boundary: this job holds no App token and no secrets. It only
-    # reads the public gha-workflows checkout and the handoff artifact.
-    permissions:
-      contents: read
+    # Containment boundary: this job holds no App token and no secrets. The
+    # public gha-workflows checkout and the artifact download work without
+    # any ambient token permissions.
+    permissions: {}
     steps:
       - name: Download the release handoff
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -473,6 +479,8 @@ jobs:
           persist-credentials: false
 
       - name: Download the decision artifact
+        # candidates travel via the artifact deliberately (outputs must not
+        # carry PR bodies)
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release-decision
@@ -508,10 +516,14 @@ jobs:
   finish:
     name: Tag the release and report
     needs: [gate, prepare, e2e, publish]
+    # The resume path (action finish) is fully handled by prepare, which tags
+    # and reports there; running this job for it would only mint a token and
+    # check out repos to do nothing, so it is excluded here.
     if: >-
       always() && needs.gate.result == 'success'
-      && (needs.gate.outputs.action != 'none'
-          || needs.gate.outputs.blocked == 'true')
+      && (needs.gate.outputs.action == 'release'
+          || (needs.gate.outputs.action == 'none'
+              && needs.gate.outputs.blocked == 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -530,6 +542,7 @@ jobs:
           permission-packages: read
 
       - name: Check out the caller repository
+        if: needs.gate.outputs.action == 'release'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ needs.gate.outputs.base_branch }}
@@ -537,6 +550,7 @@ jobs:
           persist-credentials: false
 
       - name: Check out gha-workflows at the SHA this workflow runs from
+        if: needs.gate.outputs.action == 'release'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           repository: ${{ job.workflow_repository }}
@@ -545,12 +559,15 @@ jobs:
           persist-credentials: false
 
       - name: Download the decision artifact
+        # candidates travel via the artifact deliberately (outputs must not
+        # carry PR bodies); the blocked path needs blocked_prs.json from it
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release-decision
           path: decision
 
       - name: Configure git to act as the App identity
+        if: needs.gate.outputs.action == 'release'
         env:
           APP_TOKEN: ${{ steps.mint.outputs.token }}
         run: |
@@ -570,14 +587,22 @@ jobs:
             --repo . --addon "${ADDON}" --decision decision/decision.json \
             --base "${BASE_BRANCH}" --pushed-sha "${PUSHED_SHA}"
 
-      - name: Report without tagging (publish did not succeed)
+      - name: Report without tagging (release did not complete)
         if: needs.gate.outputs.action == 'release' && needs.publish.result != 'success'
         env:
           GH_TOKEN: ${{ steps.mint.outputs.token }}
           ADDON: ${{ inputs.addon }}
           BASE_BRANCH: ${{ needs.gate.outputs.base_branch }}
+          PREPARE_RESULT: ${{ needs.prepare.result }}
         run: |
           set -euo pipefail
+          # The runner prints the exact stop point; this line only attributes
+          # correctly: a failed prepare means nothing was ever pushed.
+          if [ "${PREPARE_RESULT}" != "success" ]; then
+            echo "finish: prepare did not complete - nothing was pushed or published; reporting only" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "finish: publish did not succeed - nothing tagged; reporting only" >> "$GITHUB_STEP_SUMMARY"
+          fi
           PYTHONPATH=gha-workflows python3 -m scripts.release_runner finish \
             --repo . --addon "${ADDON}" --decision decision/decision.json \
             --base "${BASE_BRANCH}"
