@@ -58,6 +58,9 @@ MERGEABLE_POLL_SLEEP_SECONDS = 6
 CICD_APPEAR_POLL_ATTEMPTS = 12
 CICD_APPEAR_POLL_SLEEP_SECONDS = 10
 
+CICD_FAILURE_CONCLUSIONS = ("failure", "cancelled", "timed_out",
+                            "startup_failure")
+
 _IMAGE_LINE_RE = re.compile(r'^image:\s*["\']?([^"\'\s#]+)')
 _ARCH_KEY_RE = re.compile(r"^arch:\s*(.*)$")
 _ARCH_ITEM_RE = re.compile(r"^\s*-\s*(\S+)\s*$")
@@ -342,6 +345,12 @@ class ReleaseRunner:
                 f"no commit found that introduced version {version} in "
                 f"{self.config_rel} - refusing to guess a tag target")
         conclusion = self._watch_cicd(bump_commit)
+        if conclusion == "unknown":
+            raise ReleaseAbort(
+                f"cicd run on untagged bump commit {bump_commit[:8]} could "
+                f"not be confirmed after a failed watch - new releases stay "
+                f"blocked until it is verified; the next scheduled run "
+                f"re-checks")
         if conclusion != "success":
             self.report_failure(
                 version,
@@ -392,8 +401,40 @@ class ReleaseRunner:
         if run.get("status") != "completed" or not run.get("conclusion"):
             watched = self.runner.run(
                 ["gh", "run", "watch", str(run["databaseId"]), "--exit-status"])
-            return "success" if watched.returncode == 0 else "failure"
+            if watched.returncode == 0:
+                return "success"
+            return self._requery_cicd(sha)
         return str(run.get("conclusion")).lower()
+
+    def _requery_cicd(self, sha):
+        """Re-read the run once after a failed watch before calling it a failure.
+
+        ``gh run watch --exit-status`` also exits nonzero on transport
+        failures (network blips, rate limits), and a false "failure" would
+        open a failure issue whose version-keyed dedupe marker then
+        suppresses the accurate report of a later run. The API re-query is
+        the source of truth: only a completed failure-class conclusion
+        confirms the failure; an unfinished run or a failed re-query leaves
+        the outcome "unknown", which callers must treat as NOT a confirmed
+        failure (no failure issue; the next scheduled run re-checks).
+        """
+        try:
+            runs = self._gh_json([
+                "gh", "run", "list", "--commit", sha, "--workflow",
+                self.args.cicd_workflow, "--json", "conclusion,status"])
+        except ReleaseAbort:
+            return "unknown"
+        if not runs:
+            return "unknown"
+        run = runs[0]
+        if str(run.get("status") or "").lower() != "completed":
+            return "unknown"
+        conclusion = str(run.get("conclusion") or "").lower()
+        if conclusion == "success":
+            return "success"
+        if conclusion in CICD_FAILURE_CONCLUSIONS:
+            return conclusion
+        return "unknown"
 
     # ----------------------------------------------------------------- images
 
@@ -570,6 +611,11 @@ class ReleaseRunner:
 
         version = handoff.get("version") or self._version(rev=tip)
         conclusion = self._watch_cicd(tip)
+        if conclusion == "unknown":
+            raise ReleaseAbort(
+                f"cicd run on pushed SHA {tip[:8]} could not be confirmed "
+                f"after a failed watch - nothing tagged; the next scheduled "
+                f"run re-checks")
         if conclusion != "success":
             self.report_failure(
                 version,

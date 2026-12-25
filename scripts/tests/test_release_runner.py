@@ -59,6 +59,8 @@ class FakeGh:
         self.created_issues = []
         self.run_list_pages = []
         self.run_watch_rc = 0
+        self.run_list_error_after = None
+        self.run_list_calls = 0
         self.package_tags = {}
 
     def view(self, number, state="OPEN", mergeable="MERGEABLE", oid=None, rollup=None):
@@ -121,6 +123,10 @@ class FakeGh:
             self.created_issues.append({"title": title, "body": body})
             return CommandResult(0, "https://github.com/acme/repo/issues/1\n", "")
         if area == "run" and argv[2] == "list":
+            self.run_list_calls += 1
+            if (self.run_list_error_after is not None
+                    and self.run_list_calls > self.run_list_error_after):
+                return CommandResult(1, "", "HTTP 403: rate limit exceeded")
             if not self.run_list_pages:
                 page = []
             else:
@@ -654,6 +660,24 @@ class FinishPathTests(RunnerFixture, unittest.TestCase):
         self.assertEqual(len(gh.created_issues), 1)
         self.assertEqual(git("tag", "-l", "1.0.1", cwd=self.repo), "")
 
+    def test_finish_watch_unconfirmed_opens_no_issue(self):
+        # Given the watch exits nonzero and the re-query still shows the run
+        # in progress: unconfirmed is not a confirmed failure
+        self.write_decision("finish", [])
+        gh = self.green_finish_gh()
+        gh.run_list_pages = [[{"databaseId": 7, "status": "in_progress",
+                               "conclusion": None}]]
+        gh.run_watch_rc = 1
+        # When the finish path verifies the run
+        runner = self.make_runner("prepare", gh=gh)
+        code, err = self.run_subcommand(runner)
+        # Then it aborts without a failure issue and without tagging; the
+        # next scheduled run re-checks
+        self.assertEqual(code, EXIT_ABORT)
+        self.assertIn("could not be confirmed", err)
+        self.assertEqual(gh.created_issues, [])
+        self.assertEqual(git("tag", "-l", "1.0.1", cwd=self.repo), "")
+
 
 class PublishTests(RunnerFixture, unittest.TestCase):
     def setUp(self):
@@ -812,6 +836,68 @@ class PublishTests(RunnerFixture, unittest.TestCase):
         self.assertEqual(len(gh.pr_comments.get(1, [])), 1)
         self.assertEqual(len(gh.pr_comments.get(2, [])), 1)
         self.assertIn(marker, gh.pr_comments[1][0])
+
+    def test_watch_nonzero_requery_confirms_failure_reports_loud(self):
+        # Given the watch exits nonzero and the API re-query shows the run
+        # really concluded in a failure class
+        gh = self.green_publish_gh()
+        gh.run_list_pages = [
+            [{"databaseId": 42, "status": "in_progress", "conclusion": None}],
+            [{"databaseId": 42, "status": "completed", "conclusion": "failure"}],
+        ]
+        gh.run_watch_rc = 1
+        # When publish watches cicd
+        runner = self.make_runner("publish", gh=gh, git_runner=GitRunner())
+        code, err = self.run_subcommand(runner)
+        # Then the re-query confirms the failure and the loud path fires
+        self.assertEqual(code, EXIT_ABORT)
+        self.assertEqual(len(gh.created_issues), 1)
+        self.assertIn("<!-- ha-addon-auto-release:failure:obsidian:1.0.1 -->",
+                      gh.created_issues[0]["body"])
+
+    def test_watch_nonzero_requery_in_progress_opens_no_issue(self):
+        # Given the watch exits nonzero (e.g. a network blip) and the re-query
+        # still shows the run in progress: the outcome is unconfirmed
+        gh = self.green_publish_gh()
+        gh.run_watch_rc = 1
+        # When publish watches cicd
+        runner = self.make_runner("publish", gh=gh, git_runner=GitRunner())
+        code, err = self.run_subcommand(runner)
+        # Then it aborts without a failure report: the version-keyed dedupe
+        # marker must stay free for the next run's accurate report
+        self.assertEqual(code, EXIT_ABORT)
+        self.assertIn("could not be confirmed", err)
+        self.assertEqual(gh.created_issues, [])
+        self.assertEqual(gh.pr_comments, {})
+
+    def test_watch_nonzero_requery_error_opens_no_issue(self):
+        # Given the watch exits nonzero and the re-query itself fails (rate
+        # limit): the outcome stays unconfirmed
+        gh = self.green_publish_gh()
+        gh.run_watch_rc = 1
+        gh.run_list_error_after = 1
+        # When publish watches cicd
+        runner = self.make_runner("publish", gh=gh, git_runner=GitRunner())
+        code, err = self.run_subcommand(runner)
+        # Then it aborts without a failure report
+        self.assertEqual(code, EXIT_ABORT)
+        self.assertIn("could not be confirmed", err)
+        self.assertEqual(gh.created_issues, [])
+
+    def test_watch_nonzero_requery_success_proceeds(self):
+        # Given the watch exits nonzero but the re-query shows the run
+        # actually succeeded: the API is the source of truth
+        gh = self.green_publish_gh()
+        gh.run_list_pages = [
+            [{"databaseId": 42, "status": "in_progress", "conclusion": None}],
+            [{"databaseId": 42, "status": "completed", "conclusion": "success"}],
+        ]
+        gh.run_watch_rc = 1
+        # When publish watches cicd
+        runner = self.make_runner("publish", gh=gh, git_runner=GitRunner())
+        code, err = self.run_subcommand(runner)
+        # Then publish proceeds to image verification and succeeds
+        self.assertEqual(code, 0, err)
 
     def test_image_check_handles_multi_page_package_versions(self):
         # Given a package whose versions span two gh api --paginate pages
