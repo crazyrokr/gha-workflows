@@ -616,9 +616,11 @@ jobs:
           BLOCKER_NOTIFY_DAYS: ${{ inputs.blocker-notify-days }}
         run: |
           set -euo pipefail
+          # -R is required: on this path the workspace is not a git checkout,
+          # so gh has no repo context of its own (GITHUB_REPOSITORY is ambient)
           week=$(date -u +%G-W%V)
           token="ha-addon-auto-release blocked PRs ${ADDON} ${week}"
-          if [ "$(gh issue list --state open --search "${token} in:title" --json number | jq 'length')" -gt 0 ]; then
+          if [ "$(gh issue list -R "${GITHUB_REPOSITORY}" --state open --search "${token} in:title" --json number | jq 'length')" -gt 0 ]; then
             echo "blocker notification already exists for ${week}"
             exit 0
           fi
@@ -637,4 +639,4 @@ jobs:
             echo
             jq -r '.[] | "- #\(.number): \(.reason) (open since \(.createdAt))"' <<< "${stale}"
           } > blocker-body.md
-          gh issue create --title "${token} - blocked Renovate PRs" --body-file blocker-body.md
+          gh issue create -R "${GITHUB_REPOSITORY}" --title "${token} - blocked Renovate PRs" --body-file blocker-body.md
