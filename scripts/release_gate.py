@@ -297,7 +297,9 @@ def record_dependency(deps, repo, pair):
 def parse_renovate_packages(body):
     """Package names from Renovate's first body table (before any <details>).
 
-    Markdown links in Package cells are reduced to their link text.
+    A Package cell contributes the text of its first markdown link; anything
+    after that link is ignored (real cells append "([source](url))"). A cell
+    without a markdown link contributes its trimmed plain text.
     """
     body = str(body or "")
     cut = body.find("<details")
@@ -314,7 +316,8 @@ def parse_renovate_packages(body):
         cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
         if cells and all(_SEPARATOR_CELL_RE.fullmatch(cell) for cell in cells):
             continue
-        package = _LINK_RE.sub(r"\1", cells[0]).strip().strip("`").strip()
+        link = _LINK_RE.search(cells[0])
+        package = (link.group(1) if link else cells[0]).strip().strip("`").strip()
         if package:
             packages.add(package)
     return packages

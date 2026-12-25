@@ -403,6 +403,21 @@ class IneligibleTests(unittest.TestCase):
         # Then the non-ASCII arrow in the body does not break table parsing
         self.assertEqual(class_of(result, 1), "candidate")
 
+    def test_package_cell_with_source_link_suffix_accepted(self):
+        # Given a Package cell in the verbatim real PR crazyrokr/ha-obsidian#36
+        # form: the package link followed by a "([source](...))" link
+        arrow = "\u2192"
+        pr = make_pr(body=(
+            "| Package | Type | Update | Change |\n"
+            "|---|---|---|---|\n"
+            f"| [{OBSIDIAN}](https://redirect.github.com/linuxserver/docker-obsidian/packages) "
+            f"([source](https://redirect.github.com/linuxserver/docker-obsidian)) "
+            f"| final | patch | `v1.15.1-ls154` {arrow} `v1.15.1-ls156` |\n"))
+        # When the gate decides
+        result = run_decide([pr])
+        # Then only the first link's text is the package name (R15)
+        self.assertEqual(class_of(result, 1), "candidate")
+
     def test_plain_text_package_cell_stripped_and_matched(self):
         # Given a table whose Package cell is plain text (no markdown link)
         pr = make_pr(body=(
