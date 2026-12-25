@@ -699,8 +699,11 @@ class ReleaseRunner:
             outcome = f"released and tagged {version} on {self.args.pushed_sha}"
         else:
             version = self._version()
-            if self.args.prepare_failed:
+            if self.args.stop_point == "prepare":
                 outcome = (f"{version} not tagged: prepare did not complete, "
+                           f"nothing was pushed, reporting only")
+            elif self.args.stop_point == "e2e":
+                outcome = (f"{version} not tagged: the e2e suite did not pass, "
                            f"nothing was pushed, reporting only")
             else:
                 outcome = (f"{version} not tagged: publish did not succeed, "
@@ -832,9 +835,10 @@ def build_parser():
     parser.add_argument("--manifest", help="e2e manifest JSON for verify-e2e")
     parser.add_argument("--pushed-sha",
                         help="SHA publish pushed; finish tags only when given")
-    parser.add_argument("--prepare-failed", action="store_true",
-                        help="prepare did not complete (nothing was pushed); "
-                             "selects the report-only comment wording")
+    parser.add_argument("--stop-point", choices=("prepare", "e2e", "publish"),
+                        default="publish",
+                        help="last stage that could have succeeded before the "
+                             "release stopped; selects the report-only wording")
     parser.add_argument("--author-name", default=DEFAULT_AUTHOR_NAME)
     parser.add_argument("--author-email", default=DEFAULT_AUTHOR_EMAIL)
     parser.add_argument("--handoff-dir",

@@ -262,7 +262,7 @@ class RunnerFixture:
             pushed_sha=None,
             author_name="ha-app-release[bot]",
             author_email="ha-app-release[bot]@users.noreply.github.com",
-            prepare_failed=False,
+            stop_point="publish",
             handoff_dir=self.handoff_dir,
             junit_xml=os.path.join(self.tmp, "junit.xml"),
         )
@@ -1057,8 +1057,8 @@ class FinishTests(RunnerFixture, unittest.TestCase):
         # Given prepare failed (nothing was ever pushed) and finish reports
         # only, flagged by the workflow
         gh = FakeGh()
-        # When finish runs with the prepare-failed flag
-        runner = self.make_runner("finish", gh=gh, prepare_failed=True)
+        # When finish runs with the prepare stop point
+        runner = self.make_runner("finish", gh=gh, stop_point="prepare")
         code, err = self.run_subcommand(runner)
         # Then the PR comment blames prepare, not publish
         self.assertEqual(code, 0, err)
@@ -1066,10 +1066,24 @@ class FinishTests(RunnerFixture, unittest.TestCase):
         self.assertIn("prepare did not complete", body)
         self.assertNotIn("publish did not succeed", body)
 
-    def test_finish_report_only_after_publish_failure_says_publish(self):
-        # Given prepare succeeded but publish failed, so finish reports only
+    def test_finish_report_only_after_e2e_failure_says_e2e(self):
+        # Given the e2e suite failed so publish never ran (nothing pushed)
         gh = FakeGh()
-        # When finish runs without the flag
+        # When finish runs with the e2e stop point
+        runner = self.make_runner("finish", gh=gh, stop_point="e2e")
+        code, err = self.run_subcommand(runner)
+        # Then the PR comment names the e2e suite, not publish or prepare
+        self.assertEqual(code, 0, err)
+        body = gh.pr_comments[1][0]
+        self.assertIn("e2e suite did not pass", body)
+        self.assertNotIn("publish did not succeed", body)
+        self.assertNotIn("prepare did not complete", body)
+
+    def test_finish_report_only_after_publish_failure_says_publish(self):
+        # Given prepare and e2e succeeded but publish failed, so finish
+        # reports only
+        gh = FakeGh()
+        # When finish runs with the default publish stop point
         runner = self.make_runner("finish", gh=gh)
         code, err = self.run_subcommand(runner)
         # Then the PR comment blames publish
