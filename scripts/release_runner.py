@@ -30,7 +30,6 @@ real against the repository working copy.
 """
 
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -465,23 +464,21 @@ class ReleaseRunner:
 
     # -------------------------------------------------------------- loud path
 
-    def _failure_digest(self):
-        oids = sorted(str(c.get("headOid") or "")
-                      for c in (self.decision.get("candidates") or []))
-        return hashlib.sha256("\n".join(oids).encode("utf-8")).hexdigest()[:12]
-
     def _failure_marker(self, version):
-        return (f"<!-- ha-addon-auto-release:failure:{version}:"
-                f"{self._failure_digest()} -->")
+        return f"<!-- ha-addon-auto-release:failure:{version} -->"
 
     def _failure_title_token(self, version):
         """Searchable issue-title token.
 
         GitHub search tokenizes and strips markup-like text, so the HTML
         body marker is not reliably findable via --search; the plain-text
-        title token is what deduplicates the hourly re-runs.
+        title token is what deduplicates the hourly re-runs. The identity is
+        the version alone: the publish path reports with its candidate PRs
+        and the resume path reports the same version with none (the PRs are
+        already merged), so keying on candidate head OIDs would mint a second
+        issue on the next scheduled run.
         """
-        return f"ha-addon-auto-release failure {version} {self._failure_digest()}"
+        return f"ha-addon-auto-release failure {version}"
 
     def _candidate_numbers(self):
         return [c.get("number") for c in (self.decision.get("candidates") or [])
@@ -491,8 +488,8 @@ class ReleaseRunner:
         """Open the failure issue and comment on each merged PR, deduplicated.
 
         The hourly schedule must not re-spam: both the issue and the PR
-        comments carry an HTML marker keyed on the version and the sorted
-        head OIDs, and anything already carrying it is skipped.
+        comments carry an HTML marker keyed on the version alone, and
+        anything already carrying it is skipped.
         """
         marker = self._failure_marker(version)
         token = self._failure_title_token(version)

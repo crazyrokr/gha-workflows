@@ -636,7 +636,7 @@ class FinishPathTests(RunnerFixture, unittest.TestCase):
         self.assertEqual(code, EXIT_ABORT)
         self.assertIn("image", err.lower())
         self.assertEqual(len(gh.created_issues), 1)
-        self.assertIn("ha-addon-auto-release:failure:1.0.1:",
+        self.assertIn("ha-addon-auto-release:failure:1.0.1",
                       gh.created_issues[0]["body"])
         self.assertEqual(git("tag", "-l", "1.0.1", cwd=self.repo), "")
 
@@ -805,7 +805,7 @@ class PublishTests(RunnerFixture, unittest.TestCase):
         # Then the loud path fires: failure issue + comment on each merged PR
         self.assertEqual(code, EXIT_ABORT)
         self.assertEqual(len(gh.created_issues), 1)
-        marker = "ha-addon-auto-release:failure:1.0.1:"
+        marker = "ha-addon-auto-release:failure:1.0.1"
         self.assertIn(marker, gh.created_issues[0]["body"])
         self.assertIn("ha-addon-auto-release failure 1.0.1",
                       gh.created_issues[0]["title"])
@@ -874,6 +874,25 @@ class PublishTests(RunnerFixture, unittest.TestCase):
         # Then it fails closed instead of silently checking amd64 only
         self.assertEqual(code, EXIT_ABORT)
         self.assertIn("arch", err)
+
+    def test_loud_path_dedupes_across_publish_and_resume_paths(self):
+        # Given the publish path reported the failure while its candidate PRs
+        # were still in the gate decision
+        gh = self.green_publish_gh()
+        publish_runner = self.make_runner("publish", gh=gh, git_runner=GitRunner())
+        publish_runner.decision = {"candidates": [
+            {"number": 1, "headOid": self.pr_oids[1]}]}
+        publish_runner.report_failure("1.0.1", "Release 1.0.1 failed", "cicd is red")
+        # When the next scheduled run resumes (action finish: the PRs already
+        # merged, so the decision carries no candidates) and reports again
+        resume_runner = self.make_runner("prepare", gh=gh, git_runner=GitRunner())
+        resume_runner.decision = {"candidates": []}
+        resume_runner.report_failure("1.0.1", "Release 1.0.1 blocked", "cicd is red")
+        # Then the identity is version-stable and the issue is still created
+        # exactly once (candidate OIDs must not key the dedupe identity)
+        self.assertEqual(len(gh.created_issues), 1)
+        self.assertIn("ha-addon-auto-release:failure:1.0.1",
+                      gh.created_issues[0]["body"])
 
     def test_loud_path_run_twice_creates_issue_once(self):
         # Given a failure report already exists for this version + heads
