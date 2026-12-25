@@ -143,11 +143,14 @@ workflow (success on a PR run), an hourly `schedule`, and
 `workflow_dispatch`. The schedule is load-bearing, not a backstop: Renovate's
 own status-context flips (e.g. `renovate/stability-days` pending to green)
 fire no `workflow_run`, so without the schedule a fully green batch could go
-unreleased.
+unreleased. The real caller also carries a one-line
+`# zizmor: ignore[dangerous-triggers]` suppression on the `workflow_run`
+trigger — justified there (the triggering CI only runs on the repo's own
+branches and the callee mints its own App token); copy it if you run zizmor.
 
 The `vars.RELEASE_APP_ID != ''` guard keeps the job skipped — green, not red —
-until the release App is configured for the repo, so the hourly schedule
-stays inert before onboarding instead of posting failing runs.
+while the `RELEASE_APP_ID` variable is unset, so the hourly schedule stays
+inert before onboarding instead of posting failing runs.
 
 GitHub only evaluates `workflow_run` and `schedule` triggers from workflow
 files present on the repository's **default branch**. The caller file must
@@ -265,8 +268,11 @@ releases.
       there. The release targets `base-branch`, which may be a different
       branch (ha-obsidian: caller on `develop`, releases to `master`).
 - [ ] Create and install the GitHub App; set the `RELEASE_APP_ID` variable
-      and the `RELEASE_APP_PRIVATE_KEY` secret. Until both are set the job
-      stays skipped, so onboarding can happen after the file lands.
+      and the `RELEASE_APP_PRIVATE_KEY` secret. The job's skip keys only on
+      the `RELEASE_APP_ID` variable — until it is set the job stays skipped,
+      so the caller file can land before the App exists; set the secret
+      before the variable, because a set variable with a missing secret makes
+      the job run and fail red at the token mint.
 - [ ] Add the App as a ruleset bypass actor on the base branch's ruleset
       (sketch above). Without it the release push is rejected.
 - [ ] Set `dependency-regex`, anchored to the images that should trigger
@@ -274,6 +280,11 @@ releases.
 - [ ] Set `min-pr-count` — how many green candidate PRs must accumulate
       before a release fires.
 - [ ] Set `base-branch` to the branch the cicd workflow publishes from.
+- [ ] Point Renovate's `baseBranches` at `base-branch` — the gate only counts
+      PRs whose base equals `base-branch`; misaligned Renovate PRs are
+      silently classified out of scope and the workflow stays green with
+      `action: none` forever (ha-obsidian today: Renovate PRs target
+      `develop`, the gate counts `master`).
 - [ ] Set `cicd-workflow` to the exact `name:` of the cicd workflow.
 - [ ] Implement the `tests/e2e` suite (or `e2e-dir`) covering every function
       the add-on declares — a **hard prerequisite**. `verify-e2e` fails
