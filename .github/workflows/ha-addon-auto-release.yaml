@@ -1,0 +1,615 @@
+# ha-addon-auto-release - Renovate-triggered auto-release for Home Assistant add-ons.
+#
+# Reusable (workflow_call) workflow: gate -> prepare -> e2e -> publish -> finish.
+# All decision and orchestration logic lives in scripts/release_gate.py and
+# scripts/release_runner.py in this repo; every job that needs the scripts
+# checks out gha-workflows at its own running SHA (job.workflow_repository /
+# job.workflow_sha - the caller pins this workflow by full commit SHA) and runs
+# them as `PYTHONPATH=gha-workflows python3 -m scripts.<name>`. This file only
+# wires steps.
+#
+# Token model:
+#   * The default GITHUB_TOKEN stays read-only in every job. A reusable
+#     workflow's job permissions cannot exceed the caller job's grants (the
+#     callee job fails to start otherwise), and the caller is expected to grant
+#     only read scopes. Every write (release push, tag, PR comments, issues)
+#     goes through a GitHub App installation token minted per job via
+#     actions/create-github-app-token from the RELEASE_APP_PRIVATE_KEY secret.
+#   * The mint additionally requests packages: read because release_runner
+#     verifies published ghcr tags through the same ambient gh token (gh
+#     prefers GH_TOKEN over GITHUB_TOKEN).
+#   * No PAT fallback: fine-grained PATs have incomplete Checks/Actions API
+#     support, and a second half-working mode doubles the interface surface.
+#   * The e2e job is the containment boundary: no mint step, no secrets, no
+#     GH_TOKEN anywhere in it.
+#
+# Merge model: all candidate PRs are merged locally with --no-ff and pushed as
+# one batch (exactly one cicd run). There is deliberately no merge-method
+# input: repos whose ruleset enforces "require linear history" must add the
+# App installation as a bypass actor, otherwise this design cannot land merges.
+#
+# Gate PR reads (gh pr list / pr view / pr diff) rely on the add-on repo being
+# public (Supervisor store repos are); a private caller would additionally need
+# pull-requests: read on the gate job and on its caller.
+#
+# Cross-job handoff: prepare writes a git bundle + release-handoff.json into
+# its handoff dir and uploads it as one artifact; e2e and publish download it.
+# The e2e job checks the bundle out directly (git init + git fetch <bundle>
+# <branch>): the bundle is complete (no prerequisites), so no caller-repo
+# checkout is needed there, and the suite builds the container image itself.
+name: HA add-on auto-release
+
+on:
+  workflow_call:
+    inputs:
+      addon:
+        description: Add-on directory name (contains config.yaml)
+        required: true
+        type: string
+      dependency-regex:
+        description: Regex an updated dependency image repo must match (anchor it)
+        required: true
+        type: string
+      min-pr-count:
+        description: Minimum green candidate PRs required to release
+        required: false
+        type: number
+        default: 1
+      bump:
+        description: Version bump level for config.yaml (patch|minor|major)
+        required: false
+        type: string
+        default: patch
+      base-branch:
+        description: Release base branch (empty derives the repo default branch)
+        required: false
+        type: string
+        default: ""
+      author:
+        description: Expected PR author (app/renovate and renovate[bot] normalize equal)
+        required: false
+        type: string
+        default: renovate[bot]
+      e2e-dir:
+        description: Directory holding the add-on e2e suite (hard prerequisite)
+        required: false
+        type: string
+        default: tests/e2e
+      cicd-workflow:
+        description: Name of the repo cicd workflow to watch after the push
+        required: true
+        type: string
+      allowed-update-types:
+        description: Comma list of allowed dependency update levels
+        required: false
+        type: string
+        default: digest,patch,minor
+      ignored-checks:
+        description: Comma list of check name prefixes to ignore in the green gate
+        required: false
+        type: string
+        default: ""
+      allow-empty-checks:
+        description: Treat an empty statusCheckRollup as green
+        required: false
+        type: boolean
+        default: false
+      blocker-notify-days:
+        description: Notify once when a blocking PR stays older than this many days
+        required: false
+        type: number
+        default: 3
+      app-id:
+        description: GitHub App ID whose installation token performs all writes
+        required: true
+        type: string
+    secrets:
+      RELEASE_APP_PRIVATE_KEY:
+        description: PEM private key of the App identified by app-id
+        required: true
+
+concurrency:
+  group: ha-addon-auto-release-${{ inputs.addon }}-${{ github.repository }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: Gate the release decision
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      checks: read # statusCheckRollup CheckRun entries for the green-checks policy
+      statuses: read # statusCheckRollup StatusContext entries for the green-checks policy
+    outputs:
+      action: ${{ steps.decide.outputs.action }}
+      reason: ${{ steps.decide.outputs.reason }}
+      base_branch: ${{ steps.base.outputs.branch }}
+      current_version: ${{ steps.state.outputs.version }}
+      tag_exists: ${{ steps.state.outputs.tag_exists }}
+      blocked: ${{ steps.decide.outputs.blocked }}
+    steps:
+      - name: Validate inputs
+        env:
+          MIN_PR_COUNT: ${{ inputs.min-pr-count }}
+          BUMP: ${{ inputs.bump }}
+        run: |
+          set -euo pipefail
+          case "${BUMP}" in
+            patch|minor|major) ;;
+            *) echo "invalid bump '${BUMP}' (expected patch|minor|major)"; exit 1 ;;
+          esac
+          if ! [ "${MIN_PR_COUNT}" -ge 1 ] 2>/dev/null; then
+            echo "min-pr-count must be an integer >= 1, got '${MIN_PR_COUNT}'"
+            exit 1
+          fi
+
+      - name: Resolve the base branch
+        id: base
+        env:
+          INPUT_BASE: ${{ inputs.base-branch }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_BASE}" ]; then
+            echo "branch=${INPUT_BASE}" >> "$GITHUB_OUTPUT"
+          else
+            gh api "repos/${GITHUB_REPOSITORY}" --jq .default_branch >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out the caller repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ steps.base.outputs.branch }}
+          persist-credentials: false
+
+      - name: Check out gha-workflows at the SHA this workflow runs from
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: gha-workflows
+          persist-credentials: false
+
+      - name: Read the current version and tag state
+        id: state
+        env:
+          ADDON: ${{ inputs.addon }}
+        run: |
+          set -euo pipefail
+          version=$(PYTHONPATH=gha-workflows python3 -c \
+            'import sys; from scripts.bump_addon_version import find_current_version, parse_strict_version; v = find_current_version(open(sys.argv[1], encoding="utf-8").read()); print(v if v and parse_strict_version(v) else ""); raise SystemExit(0 if v and parse_strict_version(v) else 1)' \
+            "${ADDON}/config.yaml") \
+            || { echo "no strict X.Y.Z version in ${ADDON}/config.yaml - failing closed"; exit 1; }
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${version}" >/dev/null 2>&1; then
+            tag_exists=true
+          else
+            tag_exists=false
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag_exists=${tag_exists}" >> "$GITHUB_OUTPUT"
+          echo "current version ${version} (tag exists: ${tag_exists})"
+
+      - name: Fetch all open PRs
+        run: |
+          set -euo pipefail
+          gh pr list --state open --limit 100 \
+            --json number,author,title,body,baseRefName,headRefName,headRefOid,mergeable,statusCheckRollup,createdAt \
+            > prs.json
+          count=$(jq 'length' prs.json)
+          if [ "${count}" -ge 100 ]; then
+            echo "open PR count hit the 100 fetch limit - a dropped PR could hide a blocker, failing closed"
+            exit 1
+          fi
+          echo "${count} open PR(s) fetched"
+
+      - name: Fetch files and diffs for candidate-author PRs
+        env:
+          AUTHOR: ${{ inputs.author }}
+        run: |
+          set -euo pipefail
+          normalize_author() {
+            local login
+            login=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+            login=${login#app/}
+            login=${login%"[bot]"}
+            printf '%s' "${login}"
+          }
+          target=$(normalize_author "${AUTHOR}")
+          enriched=$(mktemp)
+          while IFS= read -r pr; do
+            login=$(jq -rn 'input | (.author.login // .author // "")' <<< "${pr}")
+            if [ "$(normalize_author "${login}")" = "${target}" ]; then
+              number=$(jq -rn 'input.number' <<< "${pr}")
+              files=$(gh pr view "${number}" --json files)
+              diff=$(gh pr diff "${number}")
+              jq -cn --argjson files "${files}" --arg diff "${diff}" \
+                'input + {files: ($files.files // []), diff: $diff}' <<< "${pr}" >> "${enriched}"
+              echo "enriched PR #${number} with files and diff"
+            else
+              printf '%s\n' "${pr}" >> "${enriched}"
+            fi
+          done < <(jq -c '.[]' prs.json)
+          jq -s '.' "${enriched}" > prs.json
+
+      - name: Run the release gate
+        id: decide
+        env:
+          REGEX: ${{ inputs.dependency-regex }}
+          MIN_PR_COUNT: ${{ inputs.min-pr-count }}
+          ADDON: ${{ inputs.addon }}
+          BASE_BRANCH: ${{ steps.base.outputs.branch }}
+          CURRENT_VERSION: ${{ steps.state.outputs.version }}
+          TAG_EXISTS: ${{ steps.state.outputs.tag_exists }}
+          AUTHOR: ${{ inputs.author }}
+          ALLOWED_UPDATE_TYPES: ${{ inputs.allowed-update-types }}
+          IGNORED_CHECKS: ${{ inputs.ignored-checks }}
+          ALLOW_EMPTY_CHECKS: ${{ inputs.allow-empty-checks }}
+        run: |
+          set -euo pipefail
+          args=(--pr-list prs.json --regex "${REGEX}" --min-count "${MIN_PR_COUNT}"
+                --addon "${ADDON}" --base-branch "${BASE_BRANCH}"
+                --current-version "${CURRENT_VERSION}" --tag-exists "${TAG_EXISTS}"
+                --author "${AUTHOR}" --allowed-update-types "${ALLOWED_UPDATE_TYPES}"
+                --ignored-checks "${IGNORED_CHECKS}")
+          if [ "${ALLOW_EMPTY_CHECKS}" = "true" ]; then
+            args+=(--allow-empty-checks)
+          fi
+          mkdir -p decision-out
+          PYTHONPATH=gha-workflows python3 -m scripts.release_gate "${args[@]}" \
+            > decision-out/decision.json
+          jq -c --slurpfile prs prs.json \
+            '[($prs[0] | map({key: (.number | tostring), value: .createdAt}) | from_entries) as $dates
+              | .classification[] | select(.class == "blocked")
+              | {number, reason, createdAt: ($dates[.number | tostring] // "")}]' \
+            decision-out/decision.json > decision-out/blocked_prs.json
+          action=$(jq -r '.action' decision-out/decision.json)
+          echo "action=${action}" >> "$GITHUB_OUTPUT"
+          reason=$(jq -r '.reason' decision-out/decision.json | tr '\n' ' ' | cut -c1-300)
+          echo "reason=${reason}" >> "$GITHUB_OUTPUT"
+          if [ "$(jq '[.classification[] | select(.class == "blocked")] | length' decision-out/decision.json)" -gt 0 ]; then
+            echo "blocked=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "blocked=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "decision: ${action} - ${reason}"
+          if [ "${action}" = "none" ]; then
+            echo "no release this run (exit 0 by design; see the decision artifact)"
+          fi
+
+      - name: Render the classification in the step summary
+        if: always()
+        run: |
+          set -euo pipefail
+          [ -f decision-out/decision.json ] || exit 0
+          {
+            echo "## Release gate decision"
+            echo
+            echo "- action: $(jq -r '.action' decision-out/decision.json)"
+            echo "- reason: $(jq -r '.reason' decision-out/decision.json)"
+            echo
+            echo "| PR | class | author | reason |"
+            echo "|---|---|---|---|"
+            jq -r '.classification[] | "| #\(.number) | \(.class) | \(.author) | \(.reason) |"' \
+              decision-out/decision.json
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the decision artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-decision
+          path: decision-out
+
+  prepare:
+    name: Merge candidates and bump locally
+    needs: gate
+    if: needs.gate.outputs.action != 'none'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Mint the release App token
+        id: mint
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ inputs.app-id }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-actions: read
+          permission-issues: write
+          permission-packages: read
+
+      - name: Check out the caller repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.gate.outputs.base_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out gha-workflows at the SHA this workflow runs from
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: gha-workflows
+          persist-credentials: false
+
+      - name: Download the decision artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-decision
+          path: decision
+
+      - name: Configure git to act as the App identity
+        env:
+          APP_TOKEN: ${{ steps.mint.outputs.token }}
+        run: |
+          set -euo pipefail
+          git config http.https://github.com/.extraheader "AUTHORIZATION: bearer ${APP_TOKEN}"
+
+      - name: Prepare the release bundle
+        env:
+          GH_TOKEN: ${{ steps.mint.outputs.token }}
+          ADDON: ${{ inputs.addon }}
+          BASE_BRANCH: ${{ needs.gate.outputs.base_branch }}
+          BUMP: ${{ inputs.bump }}
+        run: |
+          set -euo pipefail
+          # The runner commits under its default bot identity
+          # (ha-app-release[bot]); the minted App token carries the push rights.
+          PYTHONPATH=gha-workflows python3 -m scripts.release_runner prepare \
+            --repo . --addon "${ADDON}" --decision decision/decision.json \
+            --base "${BASE_BRANCH}" --bump "${BUMP}" \
+            --handoff-dir handoff
+
+      - name: Upload the release handoff
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-handoff
+          path: handoff
+
+  e2e:
+    name: Verify the add-on e2e suite
+    needs: [gate, prepare]
+    if: needs.gate.outputs.action == 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Containment boundary: this job holds no App token and no secrets. It only
+    # reads the public gha-workflows checkout and the handoff artifact.
+    permissions:
+      contents: read
+    steps:
+      - name: Download the release handoff
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-handoff
+          path: handoff
+
+      - name: Check out gha-workflows at the SHA this workflow runs from
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: gha-workflows
+          persist-credentials: false
+
+      - name: Check out the release bundle
+        run: |
+          set -euo pipefail
+          branch=$(jq -r '.branch' handoff/release-handoff.json)
+          mkdir repo
+          git -C repo init -q
+          git -C repo fetch -q "${GITHUB_WORKSPACE}/handoff/release.bundle" "${branch}"
+          git -C repo checkout -q -B "${branch}" FETCH_HEAD
+          git -C repo log --oneline -n 5
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.13"
+
+      - name: Install the suite requirements
+        working-directory: repo
+        run: python -m pip install --disable-pip-version-check -r tests/requirements.txt
+
+      - name: Run the e2e suite and verify coverage
+        working-directory: repo
+        env:
+          HA_APP_E2E: "1"
+          TMPDIR: ${{ github.workspace }}/.tmp
+          ADDON: ${{ inputs.addon }}
+          E2E_DIR: ${{ inputs.e2e-dir }}
+        run: |
+          set -euo pipefail
+          # TMPDIR inside the workspace keeps harness temp dirs visible to the
+          # sibling containers the harness starts on the host daemon.
+          mkdir -p "${TMPDIR}"
+          PYTHONPATH="${GITHUB_WORKSPACE}/gha-workflows" python3 -m scripts.release_runner verify-e2e \
+            --repo . --addon "${ADDON}" --e2e-dir "${E2E_DIR}" \
+            --manifest "${E2E_DIR}/coverage-manifest.json" \
+            --junit-xml "${GITHUB_WORKSPACE}/e2e-junit.xml"
+
+  publish:
+    name: Push the release once and verify
+    needs: [gate, e2e]
+    if: needs.gate.outputs.action == 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      pushed_sha: ${{ steps.publish.outputs.pushed_sha }}
+    steps:
+      - name: Mint the release App token
+        id: mint
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ inputs.app-id }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-actions: read
+          permission-issues: write
+          permission-packages: read
+
+      - name: Check out the caller repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.gate.outputs.base_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out gha-workflows at the SHA this workflow runs from
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: gha-workflows
+          persist-credentials: false
+
+      - name: Download the decision artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-decision
+          path: decision
+
+      - name: Download the release handoff
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-handoff
+          path: handoff
+
+      - name: Configure git to act as the App identity
+        env:
+          APP_TOKEN: ${{ steps.mint.outputs.token }}
+        run: |
+          set -euo pipefail
+          git config http.https://github.com/.extraheader "AUTHORIZATION: bearer ${APP_TOKEN}"
+
+      - name: Publish the release
+        id: publish
+        env:
+          GH_TOKEN: ${{ steps.mint.outputs.token }}
+          ADDON: ${{ inputs.addon }}
+          BASE_BRANCH: ${{ needs.gate.outputs.base_branch }}
+          CICD_WORKFLOW: ${{ inputs.cicd-workflow }}
+        run: |
+          set -euo pipefail
+          PYTHONPATH=gha-workflows python3 -m scripts.release_runner publish \
+            --repo . --addon "${ADDON}" --decision decision/decision.json \
+            --base "${BASE_BRANCH}" --cicd-workflow "${CICD_WORKFLOW}" \
+            --handoff-dir handoff
+
+  finish:
+    name: Tag the release and report
+    needs: [gate, prepare, e2e, publish]
+    if: >-
+      always() && needs.gate.result == 'success'
+      && (needs.gate.outputs.action != 'none'
+          || needs.gate.outputs.blocked == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Mint the release App token
+        id: mint
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ inputs.app-id }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-actions: read
+          permission-issues: write
+          permission-packages: read
+
+      - name: Check out the caller repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.gate.outputs.base_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out gha-workflows at the SHA this workflow runs from
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: gha-workflows
+          persist-credentials: false
+
+      - name: Download the decision artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-decision
+          path: decision
+
+      - name: Configure git to act as the App identity
+        env:
+          APP_TOKEN: ${{ steps.mint.outputs.token }}
+        run: |
+          set -euo pipefail
+          git config http.https://github.com/.extraheader "AUTHORIZATION: bearer ${APP_TOKEN}"
+
+      - name: Tag the pushed release and comment on the merged PRs
+        if: needs.gate.outputs.action == 'release' && needs.publish.result == 'success'
+        env:
+          GH_TOKEN: ${{ steps.mint.outputs.token }}
+          ADDON: ${{ inputs.addon }}
+          BASE_BRANCH: ${{ needs.gate.outputs.base_branch }}
+          PUSHED_SHA: ${{ needs.publish.outputs.pushed_sha }}
+        run: |
+          set -euo pipefail
+          PYTHONPATH=gha-workflows python3 -m scripts.release_runner finish \
+            --repo . --addon "${ADDON}" --decision decision/decision.json \
+            --base "${BASE_BRANCH}" --pushed-sha "${PUSHED_SHA}"
+
+      - name: Report without tagging (publish did not succeed)
+        if: needs.gate.outputs.action == 'release' && needs.publish.result != 'success'
+        env:
+          GH_TOKEN: ${{ steps.mint.outputs.token }}
+          ADDON: ${{ inputs.addon }}
+          BASE_BRANCH: ${{ needs.gate.outputs.base_branch }}
+        run: |
+          set -euo pipefail
+          PYTHONPATH=gha-workflows python3 -m scripts.release_runner finish \
+            --repo . --addon "${ADDON}" --decision decision/decision.json \
+            --base "${BASE_BRANCH}"
+
+      - name: Notify once about long-blocked PRs
+        if: needs.gate.outputs.action == 'none' && needs.gate.outputs.blocked == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.mint.outputs.token }}
+          ADDON: ${{ inputs.addon }}
+          BLOCKER_NOTIFY_DAYS: ${{ inputs.blocker-notify-days }}
+        run: |
+          set -euo pipefail
+          week=$(date -u +%G-W%V)
+          token="ha-addon-auto-release blocked PRs ${ADDON} ${week}"
+          if [ "$(gh issue list --state open --search "${token} in:title" --json number | jq 'length')" -gt 0 ]; then
+            echo "blocker notification already exists for ${week}"
+            exit 0
+          fi
+          cutoff=$(($(date -u +%s) - BLOCKER_NOTIFY_DAYS * 86400))
+          stale=$(jq -c --argjson cutoff "${cutoff}" \
+            '[.[] | select((((.createdAt // "") | fromdateiso8601?) // 0) < $cutoff)]' \
+            decision/blocked_prs.json)
+          if [ "$(jq 'length' <<< "${stale}")" -eq 0 ]; then
+            echo "no blocked PR older than ${BLOCKER_NOTIFY_DAYS} day(s)"
+            exit 0
+          fi
+          {
+            echo "<!-- ha-addon-auto-release:blocker-notify:${ADDON}:${week} -->"
+            echo
+            echo "Auto-release for \`${ADDON}\` is held back by in-scope Renovate PR(s) older than ${BLOCKER_NOTIFY_DAYS} days:"
+            echo
+            jq -r '.[] | "- #\(.number): \(.reason) (open since \(.createdAt))"' <<< "${stale}"
+          } > blocker-body.md
+          gh issue create --title "${token} - blocked Renovate PRs" --body-file blocker-body.md
