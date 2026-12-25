@@ -98,7 +98,9 @@ The flow is `gate -> prepare -> e2e -> publish -> finish`:
   `author` against `base-branch` whose diff changes an image reference
   matching `dependency-regex`, with green checks and an update level inside
   `allowed-update-types`. In-scope PRs that are not green block the release;
-  ones older than `blocker-notify-days` get one issue per week.
+  ones older than `blocker-notify-days` get one issue per week. Blocked PRs
+  are not re-notified while `action: finish` resume runs happen; that gap
+  self-resolves once the pending version's tag exists.
 - **prepare** merges every candidate locally with `--no-ff`, bumps the
   add-on's `config.yaml` version by `bump`, and hands the result to the next
   jobs as a git-bundle artifact (jobs run on fresh runners).
@@ -226,6 +228,16 @@ Setup, once per repository:
      --input ruleset-payload.json
    ```
 
+The bump commit's default git identity is
+`ha-app-release[bot] <ha-app-release[bot]@users.noreply.github.com>`. It
+assumes the App is named `ha-app-release`, and it lacks the `<app-id>+`
+prefix GitHub uses to link a bot commit to the App's account (GitHub links
+`123456+ha-app-release[bot]@users.noreply.github.com`, not the bare form).
+The push and the tag are made by the App token regardless of the commit
+author; override the identity with the runner's `--author-name` and
+`--author-email` flags if the App is named differently or the commits must
+link to the App account.
+
 ### Single-push design and the republish hazard
 
 Any push to the base branch that touches the add-on's `config.yaml`,
@@ -291,12 +303,24 @@ releases.
       closed: the suite must exist, collect at least one test, skip nothing,
       and every feature and external dependency declared in
       `coverage-manifest.json` must be covered by a passed test.
+- [ ] Provide `tests/requirements.txt` — the e2e job pip-installs that fixed
+      path regardless of `e2e-dir`, and a missing file fails the job. Set
+      `junit_family = xunit1` in the suite's pytest config: the coverage
+      check reads junit properties, which pytest only emits under xunit1
+      (xunit2 drops properties, so coverage would always fail). Both fail
+      closed.
 - [ ] If the ruleset enforces "require linear history", the bypass actor
       covers it (bypass actors skip all ruleset rules); otherwise relax the
       ruleset — the `--no-ff` merge design cannot land on a
       linear-history-only branch without a bypass.
 - [ ] Keep the hourly `schedule` in the caller: it is load-bearing, not a
       backstop.
+- [ ] **Landing condition:** the first real run must be a manually watched
+      `workflow_dispatch` run, observed gate→finish end to end, with the
+      hourly `schedule` disabled in the caller. Only after that run
+      completes cleanly may the schedule be enabled. This is a requirement,
+      not advice: an unattended first run can push a broken version to the
+      default branch before anyone is watching.
 
 ### SHA pinning
 
