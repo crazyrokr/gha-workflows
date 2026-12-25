@@ -262,6 +262,7 @@ class RunnerFixture:
             pushed_sha=None,
             author_name="ha-app-release[bot]",
             author_email="ha-app-release[bot]@users.noreply.github.com",
+            prepare_failed=False,
             handoff_dir=self.handoff_dir,
             junit_xml=os.path.join(self.tmp, "junit.xml"),
         )
@@ -1051,6 +1052,31 @@ class FinishTests(RunnerFixture, unittest.TestCase):
         self.assertEqual([c for c in git_runner.calls if "tag" in c], [])
         with open(self.summary_path, encoding="utf-8") as handle:
             self.assertIn("1.0.0", handle.read())
+
+    def test_finish_report_only_after_prepare_failure_says_prepare(self):
+        # Given prepare failed (nothing was ever pushed) and finish reports
+        # only, flagged by the workflow
+        gh = FakeGh()
+        # When finish runs with the prepare-failed flag
+        runner = self.make_runner("finish", gh=gh, prepare_failed=True)
+        code, err = self.run_subcommand(runner)
+        # Then the PR comment blames prepare, not publish
+        self.assertEqual(code, 0, err)
+        body = gh.pr_comments[1][0]
+        self.assertIn("prepare did not complete", body)
+        self.assertNotIn("publish did not succeed", body)
+
+    def test_finish_report_only_after_publish_failure_says_publish(self):
+        # Given prepare succeeded but publish failed, so finish reports only
+        gh = FakeGh()
+        # When finish runs without the flag
+        runner = self.make_runner("finish", gh=gh)
+        code, err = self.run_subcommand(runner)
+        # Then the PR comment blames publish
+        self.assertEqual(code, 0, err)
+        body = gh.pr_comments[1][0]
+        self.assertIn("publish did not succeed", body)
+        self.assertNotIn("prepare did not complete", body)
 
     def test_finish_sees_tags_that_exist_only_on_the_remote(self):
         # Given the version's tag exists only on the remote (fresh runner)

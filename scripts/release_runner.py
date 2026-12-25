@@ -699,8 +699,12 @@ class ReleaseRunner:
             outcome = f"released and tagged {version} on {self.args.pushed_sha}"
         else:
             version = self._version()
-            outcome = (f"{version} not tagged: publish did not succeed, "
-                       f"reporting only")
+            if self.args.prepare_failed:
+                outcome = (f"{version} not tagged: prepare did not complete, "
+                           f"nothing was pushed, reporting only")
+            else:
+                outcome = (f"{version} not tagged: publish did not succeed, "
+                           f"reporting only")
         marker = f"<!-- ha-addon-auto-release:summary:{version} -->"
         body = f"{marker}\n\nAuto-release: {outcome}.\n"
         for number in self._candidate_numbers():
@@ -828,6 +832,9 @@ def build_parser():
     parser.add_argument("--manifest", help="e2e manifest JSON for verify-e2e")
     parser.add_argument("--pushed-sha",
                         help="SHA publish pushed; finish tags only when given")
+    parser.add_argument("--prepare-failed", action="store_true",
+                        help="prepare did not complete (nothing was pushed); "
+                             "selects the report-only comment wording")
     parser.add_argument("--author-name", default=DEFAULT_AUTHOR_NAME)
     parser.add_argument("--author-email", default=DEFAULT_AUTHOR_EMAIL)
     parser.add_argument("--handoff-dir",

@@ -596,16 +596,18 @@ jobs:
           PREPARE_RESULT: ${{ needs.prepare.result }}
         run: |
           set -euo pipefail
-          # The runner prints the exact stop point; this line only attributes
-          # correctly: a failed prepare means nothing was ever pushed.
+          # The runner prints the exact stop point; this step only attributes
+          # correctly: a failed prepare means nothing was ever pushed, and the
+          # PR comment must not blame publish for it.
+          args=(--repo . --addon "${ADDON}" --decision decision/decision.json
+                --base "${BASE_BRANCH}")
           if [ "${PREPARE_RESULT}" != "success" ]; then
             echo "finish: prepare did not complete - nothing was pushed or published; reporting only" >> "$GITHUB_STEP_SUMMARY"
+            args+=(--prepare-failed)
           else
             echo "finish: publish did not succeed - nothing tagged; reporting only" >> "$GITHUB_STEP_SUMMARY"
           fi
-          PYTHONPATH=gha-workflows python3 -m scripts.release_runner finish \
-            --repo . --addon "${ADDON}" --decision decision/decision.json \
-            --base "${BASE_BRANCH}"
+          PYTHONPATH=gha-workflows python3 -m scripts.release_runner finish "${args[@]}"
 
       - name: Notify once about long-blocked PRs
         if: needs.gate.outputs.action == 'none' && needs.gate.outputs.blocked == 'true'
