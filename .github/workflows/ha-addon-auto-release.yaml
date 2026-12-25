@@ -267,7 +267,10 @@ jobs:
             decision-out/decision.json > decision-out/blocked_prs.json
           action=$(jq -r '.action' decision-out/decision.json)
           echo "action=${action}" >> "$GITHUB_OUTPUT"
-          reason=$(jq -r '.reason' decision-out/decision.json | tr '\n' ' ' | cut -c1-300)
+          # python slices by character, not byte: cut -c can split a
+          # multibyte character at the cut point
+          reason=$(jq -r '.reason' decision-out/decision.json | tr '\n' ' ' \
+            | python3 -c 'import sys; sys.stdout.write(sys.stdin.read()[:300])')
           echo "reason=${reason}" >> "$GITHUB_OUTPUT"
           if [ "$(jq '[.classification[] | select(.class == "blocked")] | length' decision-out/decision.json)" -gt 0 ]; then
             echo "blocked=true" >> "$GITHUB_OUTPUT"
