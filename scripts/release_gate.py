@@ -33,6 +33,8 @@ _DOCKERFILE_FROM_RE = re.compile(r"(?i)^\s*FROM\s+(?:--\S+\s+)*(\S+)")
 _BUILD_YAML_VALUE_RE = re.compile(r"^\s*[\w-]+:\s*[\"']?([^\"'\s]+)[\"']?\s*$")
 _CONFIG_IMAGE_RE = re.compile(r"^\s*image:\s*[\"']?([^\"'\s]+)[\"']?\s*$")
 _JSON_STRING_RE = re.compile(r'"([^"]+)"')
+_LOCK_ENTRY_RE = re.compile(r'^\s*"([^"]+)"\s*:\s*"(sha256:[0-9a-f]+)"\s*,?\s*$')
+LOCK_FILE_PATH = ".github/docker-lock.json"
 
 
 def parse_version(text):
@@ -160,8 +162,12 @@ def image_refs_in_line(path, line):
     elif name == "config.yaml":
         m = _CONFIG_IMAGE_RE.match(line)
         refs = [m.group(1)] if m else []
-    elif path == ".github/docker-lock.json":
-        refs = _JSON_STRING_RE.findall(line)
+    elif path == LOCK_FILE_PATH:
+        entry = _LOCK_ENTRY_RE.match(line)
+        if entry and "@" not in entry.group(1):
+            refs = [f"{entry.group(1)}@{entry.group(2)}"]
+        else:
+            refs = _JSON_STRING_RE.findall(line)
         strong = False
     else:
         refs, strong = [], False
@@ -174,7 +180,7 @@ def allowlisted_paths(addon):
         f"{addon}/build.yaml",
         f"{addon}/Dockerfile",
         f"{addon}/CHANGELOG.md",
-        ".github/docker-lock.json",
+        LOCK_FILE_PATH,
     }
 
 
@@ -182,7 +188,10 @@ def extract_dependencies(diff_files, addon):
     """Map repo -> (old_ref, new_ref) from the diff, or return a problem string.
 
     Every changed file must be allowlisted and every changed line an image
-    reference change; removals and additions pair by repo name.
+    reference change. Dockerfile/build.yaml/config.yaml pair removals and
+    additions strictly per line; docker-lock.json pairs per repo by net
+    change so formatting churn (a re-added line whose only delta is the
+    trailing comma) cancels out instead of failing as a duplicate.
     """
     allowlist = allowlisted_paths(addon)
     deps = {}
@@ -190,25 +199,99 @@ def extract_dependencies(diff_files, addon):
         path = changed["path"]
         if path not in allowlist:
             return {}, f"changed file outside allowlist: {path}"
-        old_refs, new_refs = {}, {}
-        for bucket_key, lines in (("old", changed["removed"]), ("new", changed["added"])):
-            bucket = old_refs if bucket_key == "old" else new_refs
-            for line in lines:
-                refs = image_refs_in_line(path, line)
-                if len(refs) != 1:
-                    return {}, f"non-image-ref change in {path}: {line.strip()!r}"
-                repo = parse_image_ref(refs[0])[0]
-                if repo in bucket:
-                    return {}, f"duplicate image ref for {repo} in {path}"
-                bucket[repo] = refs[0]
-        for repo in set(old_refs) | set(new_refs):
-            if repo not in old_refs or repo not in new_refs:
-                return {}, f"unpaired image ref change for {repo} in {path}"
-            pair = (old_refs[repo], new_refs[repo])
-            if repo in deps and deps[repo] != pair:
-                return {}, f"conflicting changes for {repo} across files"
-            deps[repo] = pair
+        if path == LOCK_FILE_PATH:
+            problem = merge_lock_file_dependencies(changed, deps)
+        else:
+            problem = merge_strict_file_dependencies(path, changed, deps)
+        if problem:
+            return {}, problem
     return deps, None
+
+
+def merge_strict_file_dependencies(path, changed, deps):
+    """Pair removed/added lines one-for-one per repo; return a problem or None."""
+    old_refs, new_refs = {}, {}
+    for bucket, lines in ((old_refs, changed["removed"]), (new_refs, changed["added"])):
+        for line in lines:
+            refs = image_refs_in_line(path, line)
+            if len(refs) != 1:
+                return f"non-image-ref change in {path}: {line.strip()!r}"
+            repo = parse_image_ref(refs[0])[0]
+            if repo in bucket:
+                return f"duplicate image ref for {repo} in {path}"
+            bucket[repo] = refs[0]
+    for repo in set(old_refs) | set(new_refs):
+        if repo not in old_refs or repo not in new_refs:
+            return f"unpaired image ref change for {repo} in {path}"
+        problem = record_dependency(deps, repo, (old_refs[repo], new_refs[repo]))
+        if problem:
+            return problem
+    return None
+
+
+def merge_lock_file_dependencies(changed, deps):
+    """Pair docker-lock.json changes per repo by net change (ruling R14).
+
+    Equal (repo, tag, digest) refs cancel between removals and additions as a
+    multiset, so comma/formatting churn cancels. A tag bump in the lock file
+    re-adds the previous line (only the JSON comma moves) and adds the new
+    tag line, so after cancellation the net change is one added ref whose
+    predecessor is the single canceled ref: that is the dependency pair. A
+    hunk that also drops the old line outright nets one removed plus one
+    added, which is the same pair directly. Nothing net changed contributes
+    no dependency; any other net shape fails closed.
+    """
+    path = changed["path"]
+    removed, added = [], []
+    for bucket, lines in ((removed, changed["removed"]), (added, changed["added"])):
+        for line in lines:
+            refs = image_refs_in_line(path, line)
+            if len(refs) != 1:
+                return f"non-image-ref change in {path}: {line.strip()!r}"
+            bucket.append(refs[0])
+    for repo in sorted({parse_image_ref(ref)[0] for ref in removed + added}):
+        net_removed, net_added, canceled = cancel_equal_refs(
+            [r for r in removed if parse_image_ref(r)[0] == repo],
+            [r for r in added if parse_image_ref(r)[0] == repo])
+        if not net_removed and not net_added:
+            continue
+        if len(net_removed) == 1 and len(net_added) == 1:
+            pair = (net_removed[0], net_added[0])
+        elif not net_removed and len(net_added) == 1 and len(canceled) == 1:
+            pair = (canceled[0], net_added[0])
+        else:
+            return (f"ambiguous docker-lock.json change for {repo}: "
+                    f"{len(net_removed)} net removed and {len(net_added)} net added")
+        problem = record_dependency(deps, repo, pair)
+        if problem:
+            return problem
+    return None
+
+
+def cancel_equal_refs(removed, added):
+    """Cancel equal refs between two lists as multisets.
+
+    Returns (net_removed, net_added, canceled): the refs left on each side
+    and the refs that cancelled out as formatting-only churn.
+    """
+    remaining_added = list(added)
+    net_removed = []
+    canceled = []
+    for ref in removed:
+        if ref in remaining_added:
+            remaining_added.remove(ref)
+            canceled.append(ref)
+        else:
+            net_removed.append(ref)
+    return net_removed, remaining_added, canceled
+
+
+def record_dependency(deps, repo, pair):
+    """Store a repo's pair, rejecting a cross-file disagreement; return a problem or None."""
+    if repo in deps and deps[repo] != pair:
+        return f"conflicting changes for {repo} across files"
+    deps[repo] = pair
+    return None
 
 
 def parse_renovate_packages(body):

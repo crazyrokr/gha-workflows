@@ -68,6 +68,51 @@ def default_diff():
     return dockerfile_diff(OLD_REF, NEW_REF) + lock_diff([OLD_REF], [NEW_REF])
 
 
+def real_lock_diff(removed_lines, added_lines):
+    """Lock hunk in the real docker-lock.json shape: 'image:tag' keys, digest values."""
+    removed = "".join(f"-{line}\n" for line in removed_lines)
+    added = "".join(f"+{line}\n" for line in added_lines)
+    return (
+        "diff --git a/.github/docker-lock.json b/.github/docker-lock.json\n"
+        "index 77e848f..194ac79 100644\n"
+        "--- a/.github/docker-lock.json\n"
+        "+++ b/.github/docker-lock.json\n"
+        "@@ -1,4 +1,5 @@\n"
+        " {\n"
+        f"{removed}{added}"
+        " }\n"
+    )
+
+
+# Verbatim lock+Dockerfile hunks from `gh pr diff 36 --repo crazyrokr/ha-obsidian`:
+# the tag bump re-adds the v154 line (only delta: trailing comma) and adds v156,
+# so one logical change yields one removed and two added ref lines for one repo.
+REAL_PR36_DIFF = (
+    "diff --git a/.github/docker-lock.json b/.github/docker-lock.json\n"
+    "index 77e848f..194ac79 100644\n"
+    "--- a/.github/docker-lock.json\n"
+    "+++ b/.github/docker-lock.json\n"
+    "@@ -1,4 +1,5 @@\n"
+    " {\n"
+    '   "lscr.io/linuxserver/obsidian:v1.15.1-ls153": "sha256:de6f29048621ee475bf14a7554eabf4799d83b2181566a4fdc9f58c009d6a1dc",\n'
+    '-  "lscr.io/linuxserver/obsidian:v1.15.1-ls154": "sha256:b46ff12bcb8a63900700265bb995f0e2e17f618a1afecabf6c217da13c6e9a84"\n'
+    '+  "lscr.io/linuxserver/obsidian:v1.15.1-ls154": "sha256:b46ff12bcb8a63900700265bb995f0e2e17f618a1afecabf6c217da13c6e9a84",\n'
+    '+  "lscr.io/linuxserver/obsidian:v1.15.1-ls156": "sha256:de893836695a2233d2902c110dfff5980ca3d981f67c9425e901257135677803"\n'
+    " }\n"
+    "\\ No newline at end of file\n"
+    "diff --git a/obsidian/Dockerfile b/obsidian/Dockerfile\n"
+    "index 373ad71..278b26f 100644\n"
+    "--- a/obsidian/Dockerfile\n"
+    "+++ b/obsidian/Dockerfile\n"
+    "@@ -1,4 +1,4 @@\n"
+    "-FROM lscr.io/linuxserver/obsidian:v1.15.1-ls154@sha256:b46ff12bcb8a63900700265bb995f0e2e17f618a1afecabf6c217da13c6e9a84\n"
+    "+FROM lscr.io/linuxserver/obsidian:v1.15.1-ls156@sha256:de893836695a2233d2902c110dfff5980ca3d981f67c9425e901257135677803\n"
+    " \n"
+    " RUN mkdir /share\n"
+    " COPY root /\n"
+)
+
+
 def renovate_body(packages):
     rows = "".join(
         f"| [{p}](https://redirect.github.com/linuxserver/example) | final | patch "
@@ -404,6 +449,98 @@ class IneligibleTests(unittest.TestCase):
         result = run_decide([pr])
         # Then the PR is ineligible (fail closed)
         self.assertEqual(class_of(result, 1), "ineligible")
+
+
+class DockerLockNetChangeTests(unittest.TestCase):
+    """R14: docker-lock.json hunks pair per repo by net change, not per line."""
+
+    def test_real_pr36_comma_churn_pair_is_candidate(self):
+        # Given the verbatim PR crazyrokr/ha-obsidian#36 diff: the lock hunk
+        # re-adds the v154 line (comma-only delta) and adds v156; the Dockerfile
+        # bumps v154 -> v156 with the same digests
+        pr = make_pr(diff=REAL_PR36_DIFF, body=renovate_body([OBSIDIAN]))
+        # When the gate decides
+        result = run_decide([pr])
+        # Then the comma churn cancels and the net pair makes it a candidate
+        self.assertEqual(class_of(result, 1), "candidate")
+
+    def test_lock_comma_only_churn_contributes_no_dependency(self):
+        # Given a lock hunk whose only change is a moved trailing comma
+        churn = real_lock_diff(
+            [f'  "{OBSIDIAN}:v1.15.1-ls154": "sha256:aaaa"'],
+            [f'  "{OBSIDIAN}:v1.15.1-ls154": "sha256:aaaa",'])
+        pr = make_pr(diff=churn, files=[".github/docker-lock.json"])
+        # When the gate decides
+        result = run_decide([pr])
+        # Then nothing net changed: no dependency contributed (not ineligible)
+        self.assertEqual(class_of(result, 1), "out_of_scope")
+
+    def test_lock_churn_alongside_dockerfile_pair_is_candidate(self):
+        # Given the comma-only lock churn plus a real Dockerfile bump
+        churn = real_lock_diff(
+            [f'  "{OBSIDIAN}:v1.15.1-ls154": "sha256:aaaa"'],
+            [f'  "{OBSIDIAN}:v1.15.1-ls154": "sha256:aaaa",'])
+        pr = make_pr(diff=dockerfile_diff(OLD_REF, NEW_REF) + churn)
+        # When the gate decides
+        result = run_decide([pr])
+        # Then the Dockerfile pair carries the dependency and churn cancels
+        self.assertEqual(class_of(result, 1), "candidate")
+
+    def test_lock_net_pair_agrees_with_dockerfile_pair(self):
+        # Given a lock hunk replacing v154 with v156 (digests in JSON values)
+        # and the identical pair in the Dockerfile
+        lock = real_lock_diff(
+            [f'  "{OBSIDIAN}:v1.15.1-ls154": "sha256:aaaa"'],
+            [f'  "{OBSIDIAN}:v1.15.1-ls156": "sha256:bbbb"'])
+        pr = make_pr(diff=dockerfile_diff(OLD_REF, NEW_REF) + lock)
+        # When the gate decides
+        result = run_decide([pr])
+        # Then the net lock pair agrees with the Dockerfile pair: candidate
+        self.assertEqual(class_of(result, 1), "candidate")
+
+    def test_lock_net_pair_contradicts_dockerfile_pair_ineligible(self):
+        # Given the Dockerfile bumps v154 -> v156 but the lock's net pair is v154 -> v157
+        lock = real_lock_diff(
+            [f'  "{OBSIDIAN}:v1.15.1-ls154": "sha256:aaaa"'],
+            [f'  "{OBSIDIAN}:v1.15.1-ls157": "sha256:cccc"'])
+        pr = make_pr(diff=dockerfile_diff(OLD_REF, NEW_REF) + lock)
+        # When the gate decides
+        result = run_decide([pr])
+        # Then the cross-file conflict fails closed
+        self.assertEqual(class_of(result, 1), "ineligible")
+
+    def test_lock_two_net_changes_one_repo_ineligible(self):
+        # Given one removed line and two genuinely new lines for the same repo
+        lock = real_lock_diff(
+            [f'  "{OBSIDIAN}:v1.15.1-ls154": "sha256:aaaa"'],
+            [f'  "{OBSIDIAN}:v1.15.1-ls155": "sha256:cccc"',
+             f'  "{OBSIDIAN}:v1.15.1-ls156": "sha256:bbbb"'])
+        pr = make_pr(diff=lock, files=[".github/docker-lock.json"])
+        # When the gate decides
+        result = run_decide([pr])
+        # Then the ambiguous net change fails closed
+        self.assertEqual(class_of(result, 1), "ineligible")
+
+    def test_lock_added_line_without_removal_ineligible(self):
+        # Given a net added line with no net removal (ambiguous pairing)
+        lock = real_lock_diff([], [f'  "{JELLYFIN}:v1.2.3-ls4": "sha256:dddd"'])
+        pr = make_pr(diff=lock, files=[".github/docker-lock.json"])
+        # When the gate decides
+        result = run_decide([pr])
+        # Then the unpaired net addition fails closed
+        self.assertEqual(class_of(result, 1), "ineligible")
+
+    def test_lock_digest_only_change_pairs_as_digest_update(self):
+        # Given the same key with a changed digest value: (repo, tag, digest)
+        # identity means this does NOT cancel to a no-op
+        lock = real_lock_diff(
+            [f'  "{OBSIDIAN}:v1.15.1-ls154": "sha256:aaaa"'],
+            [f'  "{OBSIDIAN}:v1.15.1-ls154": "sha256:bbbb"'])
+        pr = make_pr(diff=lock, files=[".github/docker-lock.json"])
+        # When the gate decides with only digest allowed
+        result = run_decide([pr], allowed_update_types=("digest",))
+        # Then it pairs as a digest update
+        self.assertEqual(class_of(result, 1), "candidate")
 
 
 class UpdateTypeTests(unittest.TestCase):
